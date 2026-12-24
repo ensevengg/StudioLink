@@ -16,6 +16,7 @@ from studiolink.models import LinkMode
 from studiolink.state import StateStore
 
 
+@pytest.mark.caught_bug
 def test_prune_preserves_untracked_symlink_after_lost_state(library):
     config, service, _, manifest, blob = library
     service.sync(sync_all=True, link_mode=LinkMode.SYMBOLIC_LINK)
@@ -168,6 +169,7 @@ def test_unavailable_lmstudio_directory_preserves_aliases_and_state(library):
     assert config.state_file.read_bytes() == before
 
 
+@pytest.mark.caught_bug
 def test_repull_preserves_untracked_symbolic_dependency(library):
     from conftest import DIGEST_B
 
@@ -187,6 +189,7 @@ def test_repull_preserves_untracked_symbolic_dependency(library):
     assert manual.read_bytes() == original
 
 
+@pytest.mark.caught_bug
 def test_prune_cleans_abandoned_copy_staging(library):
     config, service, _, _, blob = library
     model = service.scan()[0]

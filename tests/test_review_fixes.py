@@ -13,6 +13,7 @@ from conftest import (
     DIGEST_B,
     make_sync_record,
     write_blob,
+    write_bundle_manifest,
     write_manifest,
 )
 from test_import_lifecycle import destination
@@ -27,22 +28,7 @@ PROJECTOR_DIGEST = "sha256:" + "c" * 64
 
 
 def write_bundle(config, model_digest):
-    write_manifest(
-        config,
-        repository="llava",
-        content={
-            "layers": [
-                {
-                    "mediaType": "application/vnd.ollama.image.model",
-                    "digest": model_digest,
-                },
-                {
-                    "mediaType": "application/vnd.ollama.image.projector",
-                    "digest": PROJECTOR_DIGEST,
-                },
-            ]
-        },
-    )
+    write_bundle_manifest(config, model_digest, PROJECTOR_DIGEST)
     write_blob(config, model_digest)
     write_blob(config, PROJECTOR_DIGEST)
 

@@ -9,6 +9,7 @@ from conftest import write_blob, write_manifest
 from studiolink.models import LinkMode
 
 
+@pytest.mark.caught_bug
 @pytest.mark.parametrize("seed", range(10))
 def test_mixed_operations_remain_repairable_and_reclaimable(library, seed):
     config, service, _, original_manifest, _ = library

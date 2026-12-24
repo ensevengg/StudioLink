@@ -7,6 +7,7 @@ from conftest import (
     DIGEST_A,
     make_sync_record,
     write_blob,
+    write_bundle_manifest,
     write_manifest,
 )
 
@@ -228,22 +229,7 @@ class TestPrune:
         fake_lmstudio.models_dir = config.lmstudio_models_dir
         service = build_service(config, fake_lmstudio)
         projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
+        write_bundle_manifest(config, DIGEST_A, projector_digest)
         write_blob(config, DIGEST_A)
         write_blob(config, projector_digest)
         model = service.scan()[0]
@@ -440,22 +426,7 @@ class TestStatusAndSelection:
         fake_lmstudio.models_dir = config.lmstudio_models_dir
         service = build_service(config, fake_lmstudio)
         projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
+        write_bundle_manifest(config, DIGEST_A, projector_digest)
         write_blob(config, DIGEST_A)
         write_blob(config, projector_digest)
         assert service.sync(model_names=["llava:1b"])[0].status == "synced"
@@ -512,22 +483,7 @@ class TestStatusAndSelection:
 class TestStatusInventoryDegradation:
     def make_synced_vision_model(self, config, service):
         projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
+        write_bundle_manifest(config, DIGEST_A, projector_digest)
         write_blob(config, DIGEST_A)
         write_blob(config, projector_digest)
         model = OllamaAdapter(config).scan_models()[0]

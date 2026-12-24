@@ -90,33 +90,20 @@ class TestPlatformDefaults:
         )
         assert config.lms_exe == tmp_path / ".lmstudio" / "bin" / "lms.exe"
 
-    def test_windows_prefers_ollama_on_path(self, monkeypatch, tmp_path):
-        found = tmp_path / "tools" / "ollama.exe"
+    @pytest.mark.parametrize("tool", ["ollama", "lms"])
+    def test_windows_prefers_executable_on_path(self, monkeypatch, tmp_path, tool):
+        found = tmp_path / "tools" / f"{tool}.exe"
         monkeypatch.setattr(sys, "platform", "win32")
         monkeypatch.setattr(
             config_module.shutil,
             "which",
-            lambda name: str(found) if name == "ollama" else None,
+            lambda name: str(found) if name == tool else None,
         )
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
         config = StudioLinkConfig.from_env()
 
-        assert config.ollama_exe == found
-
-    def test_windows_prefers_lms_on_path(self, monkeypatch, tmp_path):
-        found = tmp_path / "tools" / "lms.exe"
-        monkeypatch.setattr(sys, "platform", "win32")
-        monkeypatch.setattr(
-            config_module.shutil,
-            "which",
-            lambda name: str(found) if name == "lms" else None,
-        )
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-
-        config = StudioLinkConfig.from_env()
-
-        assert config.lms_exe == found
+        assert getattr(config, f"{tool}_exe") == found
 
     def test_posix_defaults_without_path_lookup(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "platform", "linux")
