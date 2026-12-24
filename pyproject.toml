@@ -26,10 +26,11 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+test = ["pytest>=8.0"]
 dev = [
+  "studiolink[test]",
   "build>=1.2",
   "pyright>=1.1.390",
-  "pytest>=8.0",
   "ruff>=0.9",
 ]
 
