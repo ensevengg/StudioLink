@@ -3,6 +3,16 @@
 All notable changes to StudioLink are documented here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Faster startup. Every command starts about 10 ms sooner. `sdl help` and
+  `sdl upgrade` no longer read the configuration. With
+  `STUDIOLINK_OLLAMA_MODELS_DIR` or `OLLAMA_MODELS` set, StudioLink no longer
+  asks systemd where Ollama keeps its models, so a slow or hung `systemctl`
+  (up to 5 s) no longer delays every command.
+
 ## [0.3.0] - 2026-11-18
 
 ### ⚠️ Behavior changes — read before upgrading

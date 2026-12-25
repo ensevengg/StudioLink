@@ -215,6 +215,24 @@ class TestLinuxOllamaStoreDetection:
         assert StudioLinkConfig.from_env().ollama_models_dir == tmp_path / "mine"
 
 
+@pytest.mark.parametrize("env_name", ["STUDIOLINK_OLLAMA_MODELS_DIR", "OLLAMA_MODELS"])
+def test_models_dir_override_skips_systemd_probe(monkeypatch, tmp_path, env_name):
+    # A hung systemctl costs up to 5 s per command; an override must avoid it.
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.setattr(config_module.subprocess, "run", fake_run)
+    monkeypatch.setenv(env_name, str(tmp_path / "mine"))
+
+    assert StudioLinkConfig.from_env().ollama_models_dir == tmp_path / "mine"
+    assert calls == []
+
+
 class TestSystemdOllamaModels:
     def run_with(self, monkeypatch, stdout=None, error=None):
         def fake_run(*args, **kwargs):
