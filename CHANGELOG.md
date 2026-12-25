@@ -3,6 +3,18 @@
 All notable changes to StudioLink are documented here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Faster first sync with `--hard-link` and `--symbolic-link` (the default
+  modes). Each sync still runs `lms import` until one file of a link mode
+  lands where StudioLink expects; StudioLink then creates the remaining links
+  itself, as `lms import` would, instead of launching `lms` for every file
+  (about 0.15 s each, more on a cold or slow machine). A link that fails falls
+  back to `lms import`. Copy mode is unchanged. Records of these imports store
+  no `lms` command line.
+
 ## [0.3.0] - 2026-11-18
 
 ### ⚠️ Behavior changes — read before upgrading

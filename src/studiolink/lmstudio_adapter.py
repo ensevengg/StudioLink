@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,9 @@ class LMStudioError(Exception):
 class LMStudioAdapter:
     def __init__(self, config: StudioLinkConfig) -> None:
         self.config = config
+        # Link modes for which a real ``lms import`` landed in our transaction
+        # directory, proving lms and StudioLink use the same models folder.
+        self._verified_link_modes: set[LinkMode] = set()
 
     def get_version(self) -> str | None:
         try:
@@ -120,6 +124,15 @@ class LMStudioAdapter:
         link_mode: LinkMode,
         dry_run: bool = False,
     ) -> ImportResult:
+        """Import one file into ``user_repo`` without overwriting anything.
+
+        The file is staged in a transaction directory, checked, then published.
+        Copies always run ``lms import``. A link mode runs ``lms import`` until
+        one import of that mode lands where expected, which proves lms uses
+        this models folder; later imports of that mode on this adapter create
+        the link directly, falling back to lms if that fails. Such results
+        have an empty ``command``.
+        """
         actual_directory = lmstudio_models_directory(Path.home())
         if actual_directory.resolve() != self.config.lmstudio_models_dir.resolve():
             raise LMStudioError(
@@ -142,6 +155,19 @@ class LMStudioAdapter:
                 "destination exists",
             )
         with import_transaction(self.config.lmstudio_models_dir, source.name) as staged:
+            if (
+                not dry_run
+                and link_mode in self._verified_link_modes
+                and self._link_directly(source, staged, link_mode)
+            ):
+                publish_import(staged, target)
+                return ImportResult(
+                    command=(),
+                    stdout=f"Imported model to {target}",
+                    stderr="",
+                    return_code=0,
+                    dry_run=False,
+                )
             command = [
                 str(self.config.lms_exe),
                 "import",
@@ -173,6 +199,8 @@ class LMStudioAdapter:
                         "invalid imported file",
                     )
                 publish_import(staged, target)
+                if link_mode is not LinkMode.COPY:
+                    self._verified_link_modes.add(link_mode)
             return ImportResult(
                 command=tuple(command),
                 stdout=f"Imported model to {target}" if not dry_run else result.stdout,
@@ -180,6 +208,34 @@ class LMStudioAdapter:
                 return_code=result.returncode,
                 dry_run=dry_run,
             )
+
+    @staticmethod
+    def _link_directly(source: Path, staged: Path, link_mode: LinkMode) -> bool:
+        """Create the link ``lms import`` would create, without launching lms.
+
+        In link modes lms only runs ``link(source, staged)`` or
+        ``symlink(source, staged)``; it never notifies LM Studio. Returns
+        False, leaving nothing staged, when the link fails or is not what lms
+        would have made, so the caller can run lms and keep its errors.
+        """
+        try:
+            if link_mode is LinkMode.HARD_LINK:
+                # link(2) links the path itself, like node's fs.link.
+                if os.link in os.supports_follow_symlinks:
+                    os.link(source, staged, follow_symlinks=False)
+                else:
+                    os.link(source, staged)
+            else:
+                staged.symlink_to(source)
+            if healthy_destination(staged, source, link_mode, compare_contents=False):
+                return True
+        except OSError:
+            pass
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
     @staticmethod
     def _run(
