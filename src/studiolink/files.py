@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -254,6 +254,15 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
+def _still_link(path: Path, note: Callable[[OSError], None]) -> bool:
+    """The per-path link check, noting any error it raises."""
+    try:
+        return _is_link(path)
+    except OSError as exc:
+        note(exc)
+        return False
+
+
 def _canonical(path: Path) -> Path:
     """One spelling per entry: real parent directory plus the entry's own name.
 
@@ -281,18 +290,71 @@ class SymlinkReferences:
         def note(exc: OSError) -> None:
             self.errors.append(str(exc))
 
-        for directory, dirs, files in os.walk(root, onerror=note):
-            for name in (*dirs, *files):
-                path = Path(directory) / name
+        # The same traversal, links and errors as
+        # os.walk(root, followlinks=False, onerror=note) with an lstat of every
+        # entry, but the type comes from the directory entry, so files cost
+        # no system call. Folders are visited in os.walk's order.
+        pending = [os.fspath(root)]
+        while pending:
+            directory = pending.pop()
+            links: list[Path] = []
+            subdirs: list[str] = []
+            problems: list[OSError] = []
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        self._classify(entry, links, subdirs, problems.append)
+            except OSError as exc:
+                # Like os.walk, drop a folder that could not be listed in full;
+                # the error alone already stops any removal.
+                note(exc)
+                continue
+            for problem in problems:
+                note(problem)
+            for link in links:
                 try:
-                    if _is_link(path):
-                        target = self._key(link_target(path))
-                        self._targets.setdefault(target, set()).add(path)
+                    target = self._key(link_target(link))
                 except OSError as exc:
-                    note(exc)
-            # os.walk skips symlinked folders but enters Windows junctions;
-            # one pointing back up the tree would loop until paths overflow.
-            dirs[:] = [d for d in dirs if not Path(directory, d).is_junction()]
+                    # Gone or replaced since the listing: decide as the
+                    # per-path check did, which looked first and read second.
+                    if _still_link(link, note):
+                        note(exc)
+                    continue
+                self._targets.setdefault(target, set()).add(link)
+            pending.extend(reversed(subdirs))
+
+    @staticmethod
+    def _classify(
+        entry: os.DirEntry[str],
+        links: list[Path],
+        subdirs: list[str],
+        note: Callable[[OSError], None],
+    ) -> None:
+        """Sort one entry into a link to record or a real folder to enter.
+
+        Links (symlinks and Windows junctions) are recorded and never entered:
+        os.walk skips symlinked folders, and a junction pointing back up the
+        tree would loop until paths overflow. When the entry's cached type is
+        unavailable (``DT_UNKNOWN`` falls back to an lstat that may fail),
+        decide exactly as the per-path checks did.
+        """
+        try:
+            if entry.is_symlink() or entry.is_junction():
+                links.append(Path(entry.path))
+            elif entry.is_dir(follow_symlinks=False):
+                subdirs.append(entry.path)
+            return
+        except OSError:
+            pass
+        path = Path(entry.path)
+        try:
+            is_dir = entry.is_dir()
+        except OSError:
+            is_dir = False
+        if _still_link(path, note):
+            links.append(path)
+        elif is_dir and not os.path.islink(path) and not path.is_junction():
+            subdirs.append(entry.path)
 
     def protects(self, path: Path, *, removed: Collection[Path] = ()) -> bool:
         """Whether a link that still exists depends on ``path``.
@@ -300,7 +362,6 @@ class SymlinkReferences:
         A link to a directory that holds ``path`` counts too, as long as that
         directory is below the models root.
         """
-        gone = {self._key(p) for p in removed}
         key = self._key(path)
         candidates = [key]
         candidates.extend(
@@ -308,11 +369,17 @@ class SymlinkReferences:
             for parent in key.parents
             if parent != self.root and parent.is_relative_to(self.root)
         )
-        return any(
-            self._key(link) not in gone and _is_link(link)
+        links = [
+            link
             for candidate in candidates
             for link in self._targets.get(candidate, ())
-        )
+        ]
+        if not links:
+            return False
+        # Only spelled out when a link is involved: prune passes a set of
+        # removed paths that grows with every file it deletes.
+        gone = {self._key(p) for p in removed}
+        return any(self._key(link) not in gone and _is_link(link) for link in links)
 
     def _key(self, path: Path) -> Path:
         # Cached: prune asks about a growing set of removed paths per call.

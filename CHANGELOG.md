@@ -3,6 +3,18 @@
 All notable changes to StudioLink are documented here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Syncing many re-pulled models no longer slows down with the size of the
+  library: clearing out each superseded import used to recheck every other
+  model's files and stat every file in LM Studio's folder. Re-pulling 300
+  models now takes 5.5 s instead of 11 s, and 1000 models 30 s instead of
+  227 s. `sdl prune` with many removed models is faster too. The safety
+  checks are unchanged: LM Studio's folder is still scanned for your own links
+  right before each old import is deleted.
+
 ## [0.3.0] - 2026-11-18
 
 ### ⚠️ Behavior changes — read before upgrading

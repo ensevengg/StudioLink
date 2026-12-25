@@ -9,7 +9,7 @@ import tempfile
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from studiolink.config import StudioLinkConfig
 from studiolink.files import (
@@ -61,6 +61,10 @@ class Syncer:
         self.config = config
         self.lmstudio = lmstudio
         self.state = state
+        # id(record) -> (record, _file_names(record)). Names depend only on the
+        # frozen record, never on the filesystem, so they cannot go stale; the
+        # stored record guards against a reused id.
+        self._names: dict[int, tuple[SyncRecord, frozenset[PurePath] | None]] = {}
 
     def sync(
         self,
@@ -94,6 +98,7 @@ class Syncer:
         if not dry_run:
             recover_imports(self.config.lmstudio_models_dir)
         records = self.state.get_all_records()
+        self._names.clear()
         if not dry_run:
             # Fail before importing anything if the old file can't be kept.
             self.state.set_aside_corrupt()
@@ -458,15 +463,30 @@ class Syncer:
         record: SyncRecord,
         records: dict[str, SyncRecord],
     ) -> None:
-        """Remove imports and aliases the new record no longer uses."""
+        """Remove imports and aliases the new record no longer uses.
+
+        remove_import only asks whether the old record's own destinations and
+        aliases are kept, and a kept path can only equal one with the same
+        file name. So only records sharing a file name with the old one are
+        resolved, fresh as before; the rest cannot protect anything here.
+        """
         root = self.config.lmstudio_models_dir
+        at_risk = self._file_names(existing)
         keep = self._targets(record)
         keep.update(artifact.import_alias_path for artifact in record.artifacts)
         for name, other in records.items():
-            if name != record.canonical_name:
+            if name != record.canonical_name and _may_share(
+                at_risk, self._file_names(other)
+            ):
                 keep.update(self._targets(other))
                 keep.update(artifact.import_alias_path for artifact in other.artifacts)
         remove_import(existing, root, self.config.import_staging_dir, keep=keep)
+
+    def _file_names(self, record: SyncRecord) -> frozenset[PurePath] | None:
+        cached = self._names.get(id(record))
+        if cached is None or cached[0] is not record:
+            cached = self._names[id(record)] = (record, _file_names(record))
+        return cached[1]
 
     def _confirm_bundle(
         self, model: OllamaModel, record: SyncRecord, status: str, message: str
@@ -655,3 +675,30 @@ def _format_import_message(result: ImportResult) -> str:
         if lines:
             return lines[-1]
     return "imported successfully"
+
+
+def _file_names(record: SyncRecord) -> frozenset[PurePath] | None:
+    """Every file name a destination or alias of ``record`` can end in.
+
+    ``artifact_destination`` keeps the recorded import's name or falls back to
+    the alias name, and resolving only ever changes the folders above it.
+    Names are compared as paths, so they match exactly when full paths could
+    (case-insensitively on Windows). ``None`` means unknown: a path with no
+    name (a damaged record) ends in whatever folder it resolves to.
+    """
+    names: set[PurePath] = set()
+    for artifact in record.artifacts:
+        paths = [artifact.import_alias_path, artifact.imported_model_path]
+        for path in paths:
+            if path is None:
+                continue
+            if not path.name:
+                return None
+            names.add(PurePath(path.name))
+    return frozenset(names)
+
+
+def _may_share(
+    left: frozenset[PurePath] | None, right: frozenset[PurePath] | None
+) -> bool:
+    return left is None or right is None or not left.isdisjoint(right)
