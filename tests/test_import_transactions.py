@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -83,6 +84,55 @@ with import_transaction(Path(sys.argv[1]), 'weights.gguf') as target:
     recover_imports(tmp_path)
     assert not list(tmp_path.rglob("*.gguf"))
     assert not list((tmp_path / ".studiolink-transactions").iterdir())
+
+
+def test_recovery_removes_empty_directory_of_a_killed_import(tmp_path):
+    from studiolink.transactions import TRANSACTIONS, recover_imports
+
+    # What a kill between creating the directory and the first write leaves.
+    work = tmp_path / TRANSACTIONS / "import-killed"
+    work.mkdir(parents=True)
+    recover_imports(tmp_path, dry_run=True)
+    assert work.is_dir()
+    recover_imports(tmp_path)
+    assert not work.exists()
+
+
+def test_transaction_survives_recovery_removing_its_empty_directory(
+    tmp_path, monkeypatch
+):
+    import tempfile
+
+    from studiolink.transactions import TRANSACTIONS, import_transaction
+
+    real_mkdtemp, real_mkdir = tempfile.mkdtemp, Path.mkdir
+    created = []
+
+    def recovery_runs():
+        # What another process's recovery does: rmdir, which only removes
+        # an empty directory.
+        try:
+            os.rmdir(created[-1])
+        except OSError:
+            pass
+
+    def mkdtemp(*args, **kwargs):
+        created.append(real_mkdtemp(*args, **kwargs))
+        if len(created) == 1:
+            recovery_runs()
+        return created[-1]
+
+    def mkdir(self, *args, **kwargs):
+        real_mkdir(self, *args, **kwargs)
+        if self.parent.name == TRANSACTIONS:
+            recovery_runs()  # Just before the lock file is opened.
+
+    monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    with import_transaction(tmp_path, "weights.gguf") as target:
+        target.write_bytes(b"GGUF")
+    assert len(created) == 2
+    assert not list((tmp_path / TRANSACTIONS).iterdir())
 
 
 def test_recovery_preserves_active_transaction(tmp_path):

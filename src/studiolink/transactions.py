@@ -58,6 +58,8 @@ def _remove_empty(work: Path) -> None:
     try:
         (work / "lock.json.lock").unlink(missing_ok=True)
         work.rmdir()
+    except FileNotFoundError:
+        pass  # Recovery removed it once it was empty.
     except OSError as exc:
         logger.warning(
             "Left unexpected files in %s (%s); inspect and delete them by hand",
@@ -100,7 +102,17 @@ def recover_imports(models: Path, *, dry_run: bool = False) -> tuple[PruneResult
         marker = work / MARKER
         try:
             payload = json.loads(marker.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
+            if not dry_run:
+                # A process killed before its first write leaves an empty
+                # directory. rmdir refuses anything non-empty, and a live
+                # importer makes a new directory if it loses its empty one.
+                try:
+                    work.rmdir()
+                except OSError:
+                    pass
+            continue
+        except ValueError:
             continue
         filename = payload.get("filename") if isinstance(payload, dict) else None
         if (
@@ -137,11 +149,22 @@ def recover_imports(models: Path, *, dry_run: bool = False) -> tuple[PruneResult
     return tuple(results)
 
 
+def _new_work(root: Path) -> Path:
+    while True:
+        work = Path(tempfile.mkdtemp(prefix="import-", dir=root))
+        try:
+            # Non-empty from here on, so recovery's rmdir cannot remove it.
+            (work / "lock.json.lock").touch()
+            return work
+        except FileNotFoundError:
+            continue  # Recovery removed it while it was still empty.
+
+
 @contextmanager
 def import_transaction(models: Path, filename: str) -> Iterator[Path]:
     root = _root(models)
     root.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="import-", dir=root))
+    work = _new_work(root)
     try:
         with StateStore(work / "lock.json").lock():
             (work / MARKER).write_text(

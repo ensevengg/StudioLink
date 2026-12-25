@@ -67,7 +67,17 @@ def fake_lms(lms_root: Path, imports: list[list[str]], *, behaviour=None):
 
 
 @pytest.fixture
-def setup(make_config, monkeypatch):
+def home(tmp_path, monkeypatch):
+    """A throwaway home, so reading what lms reads never touches the real one."""
+    path = tmp_path / "home"
+    path.mkdir()
+    monkeypatch.setenv("HOME", str(path))
+    monkeypatch.setenv("USERPROFILE", str(path))
+    return path
+
+
+@pytest.fixture
+def setup(make_config, monkeypatch, home):
     def _setup(count=3, *, lms_root=None, behaviour=None, settings_dir=None):
         config = make_config()
         monkeypatch.setattr(
@@ -267,12 +277,12 @@ def test_verified_symlink_mode_does_not_verify_hard_links(setup):
     adapter.import_model(
         str(aliases[0]), user_repo="ollama/a", link_mode=LinkMode.SYMBOLIC_LINK
     )
-    assert adapter._verified_link_modes == {LinkMode.SYMBOLIC_LINK}
+    assert set(adapter._verified_link_modes) == {LinkMode.SYMBOLIC_LINK}
     adapter.import_model(
         str(aliases[1]), user_repo="ollama/b", link_mode=LinkMode.HARD_LINK
     )
     assert len(imports) == 2
-    assert adapter._verified_link_modes == set(LINK_MODES)
+    assert set(adapter._verified_link_modes) == set(LINK_MODES)
 
 
 @pytest.mark.parametrize("mode", LINK_MODES)
@@ -327,6 +337,71 @@ def test_projector_bundles_link_directly(setup, mode):
     assert len(targets) == 6
     assert sum(path.name.startswith("mmproj-") for path in targets) == 3
     assert all(status.synced for status in service.status())
+
+
+@pytest.mark.parametrize("mode", LINK_MODES)
+def test_lms_writing_a_sidecar_keeps_using_lms(setup, mode):
+    # A future lms that writes metadata beside the link does more than we would.
+    def sidecar(count, command):
+        repo = command[command.index("--user-repo") + 1]
+        (config.lmstudio_models_dir / repo / "model.json").write_text("{}")
+
+    config, service, imports = setup(3, behaviour=sidecar)
+    results = service.sync(sync_all=True, link_mode=mode)
+    assert [result.status for result in results] == ["synced"] * 3
+    assert len(imports) == 3
+    assert len(published(config)) == 3
+
+
+def test_lms_writing_other_link_text_keeps_using_lms(setup):
+    # Same file, but not the text symlink_to(source) writes.
+    def relative_link(count, command):
+        source = Path(command[2])
+        repo = command[command.index("--user-repo") + 1]
+        target = config.lmstudio_models_dir / repo / source.name
+        target.symlink_to(os.path.relpath(source, target.parent))
+        return subprocess.CompletedProcess(command, 0, "done", "")
+
+    config, service, imports = setup(3, behaviour=relative_link)
+    results = service.sync(sync_all=True, link_mode=LinkMode.SYMBOLIC_LINK)
+    assert [result.status for result in results] == ["synced"] * 3
+    assert len(imports) == 3
+
+
+@pytest.mark.parametrize("mode", LINK_MODES)
+@pytest.mark.parametrize(
+    "change",
+    ["home pointer", "cache home", "settings", "pointer written by lms"],
+)
+def test_lms_home_change_proves_the_folder_again(
+    setup, monkeypatch, home, mode, change
+):
+    # lms finds its home itself (findLMStudioHome); a change after the proof
+    # sends the next import back through lms, which proves the folder again.
+    def first_lms_writes_pointer(count, command):
+        if count == 1 and change == "pointer written by lms":
+            (home / ".lmstudio-home-pointer").write_text(str(home / ".lmstudio"))
+
+    config, service, imports = setup(4, behaviour=first_lms_writes_pointer)
+    publish = adapter_module.publish_import
+    published_count = []
+
+    def publish_then_change(staged, target):
+        publish(staged, target)
+        published_count.append(target)
+        if len(published_count) == 1:
+            if change == "home pointer":
+                (home / ".lmstudio-home-pointer").write_text(str(home / "moved"))
+            elif change == "cache home":
+                (home / ".cache" / "lm-studio").mkdir(parents=True)
+            elif change == "settings":
+                (home / ".lmstudio").mkdir()
+                (home / ".lmstudio" / "settings.json").write_text("{}")
+
+    monkeypatch.setattr(adapter_module, "publish_import", publish_then_change)
+    results = service.sync(sync_all=True, link_mode=mode)
+    assert [result.status for result in results] == ["synced"] * 4
+    assert len(imports) == 2
 
 
 KILLED_SYNC = """

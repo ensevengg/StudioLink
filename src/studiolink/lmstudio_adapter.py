@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from studiolink.config import StudioLinkConfig, lmstudio_models_directory
-from studiolink.files import destination_path, healthy_destination
+from studiolink.files import destination_path, healthy_destination, link_target
 from studiolink.models import ImportResult, LinkMode, LMStudioModel
 from studiolink.transactions import TRANSACTIONS, import_transaction, publish_import
 
@@ -31,9 +31,10 @@ class LMStudioError(Exception):
 class LMStudioAdapter:
     def __init__(self, config: StudioLinkConfig) -> None:
         self.config = config
-        # Link modes for which a real ``lms import`` landed in our transaction
-        # directory, proving lms and StudioLink use the same models folder.
-        self._verified_link_modes: set[LinkMode] = set()
+        # Link modes for which a real ``lms import`` made exactly the link we
+        # would make in our transaction directory, proving lms and StudioLink
+        # use the same models folder, with the facts lms found it from then.
+        self._verified_link_modes: dict[LinkMode, tuple[str | None, ...]] = {}
 
     def get_version(self) -> str | None:
         try:
@@ -128,10 +129,12 @@ class LMStudioAdapter:
 
         The file is staged in a transaction directory, checked, then published.
         Copies always run ``lms import``. A link mode runs ``lms import`` until
-        one import of that mode lands where expected, which proves lms uses
-        this models folder; later imports of that mode on this adapter create
-        the link directly, falling back to lms if that fails. Such results
-        have an empty ``command``.
+        one import of that mode leaves exactly the link StudioLink would make,
+        and nothing else, in the transaction directory, which proves lms uses
+        this models folder. Later imports of that mode on this adapter create
+        the link directly while what lms reads to find that folder is
+        unchanged, falling back to lms if that fails. Such results have an
+        empty ``command``.
         """
         actual_directory = lmstudio_models_directory(Path.home())
         if actual_directory.resolve() != self.config.lmstudio_models_dir.resolve():
@@ -155,6 +158,10 @@ class LMStudioAdapter:
                 "destination exists",
             )
         with import_transaction(self.config.lmstudio_models_dir, source.name) as staged:
+            facts = self._lms_home_facts()
+            if self._verified_link_modes.get(link_mode, facts) != facts:
+                # LM Studio's home or settings changed: prove the folder again.
+                del self._verified_link_modes[link_mode]
             if (
                 not dry_run
                 and link_mode in self._verified_link_modes
@@ -179,6 +186,7 @@ class LMStudioAdapter:
             ]
             if dry_run:
                 command.append("--dry-run")
+            entries = set(os.listdir(staged.parent))
             try:
                 result = self._run(command, check=True, timeout=IMPORT_TIMEOUT)
             except subprocess.CalledProcessError as exc:
@@ -198,9 +206,14 @@ class LMStudioAdapter:
                         -1,
                         "invalid imported file",
                     )
+                trusted = (
+                    link_mode is not LinkMode.COPY
+                    and set(os.listdir(staged.parent)) == entries | {staged.name}
+                    and _same_link(staged, source, link_mode)
+                )
                 publish_import(staged, target)
-                if link_mode is not LinkMode.COPY:
-                    self._verified_link_modes.add(link_mode)
+                if trusted:
+                    self._verified_link_modes[link_mode] = facts
             return ImportResult(
                 command=tuple(command),
                 stdout=f"Imported model to {target}" if not dry_run else result.stdout,
@@ -208,6 +221,30 @@ class LMStudioAdapter:
                 return_code=result.returncode,
                 dry_run=dry_run,
             )
+
+    def _lms_home_facts(self) -> tuple[str | None, ...]:
+        """What ``lms`` reads to find its models folder, cheap to compare.
+
+        ``lms`` (findLMStudioHome) uses the path in
+        ``~/.lmstudio-home-pointer``, else ``~/.cache/lm-studio`` if present,
+        else ``~/.lmstudio``, and writes the pointer when it is missing; the
+        folder is that home's ``settings.json`` ``downloadsFolder``.
+        """
+        home = Path(os.path.realpath(Path.home()))
+        pointer = _read_text(home / ".lmstudio-home-pointer")
+        if pointer is not None:
+            lms_home = Path(pointer.strip())
+        elif (home / ".cache" / "lm-studio").exists():
+            lms_home = home / ".cache" / "lm-studio"
+        else:
+            lms_home = home / ".lmstudio"
+        return (
+            str(home),
+            pointer,
+            str(lms_home),
+            _read_text(lms_home / "settings.json"),
+            str(self.config.lmstudio_models_dir.resolve()),
+        )
 
     @staticmethod
     def _link_directly(source: Path, staged: Path, link_mode: LinkMode) -> bool:
@@ -265,3 +302,23 @@ class LMStudioAdapter:
                 -1,
                 str(exc),
             ) from exc
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _same_link(staged: Path, source: Path, link_mode: LinkMode) -> bool:
+    """Whether lms made the link :meth:`LMStudioAdapter._link_directly` makes."""
+    try:
+        if link_mode is LinkMode.HARD_LINK:
+            return not staged.is_symlink()
+        # The text symlink_to(source) writes; Windows may report \\?\ forms.
+        return os.readlink(staged) == str(source) or (
+            os.name == "nt" and link_target(staged) == source
+        )
+    except OSError:
+        return False
