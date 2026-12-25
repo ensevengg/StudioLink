@@ -14,6 +14,7 @@ import pytest
 from conftest import write_blob, write_manifest
 
 import studiolink.lmstudio_adapter as adapter_module
+from studiolink.files import link_target
 from studiolink.lmstudio_adapter import LMStudioAdapter
 from studiolink.models import LinkMode
 from studiolink.service import StudioLinkService
@@ -119,7 +120,7 @@ def test_link_imports_launch_lms_once(setup, mode):
         assert target.samefile(alias)
         if mode is LinkMode.SYMBOLIC_LINK:
             # Like lms: a link to the absolute path it was given.
-            assert Path(os.readlink(target)) == alias.absolute()
+            assert link_target(target) == alias.absolute()
     assert all(result.message.startswith("Imported model to") for result in results)
     assert not transaction_entries(config)
     # Records stay in the 0.3.0 format: direct imports store no command.
