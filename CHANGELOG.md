@@ -3,6 +3,18 @@
 All notable changes to StudioLink are documented here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A hung `lms` no longer blocks a sync for hours. Hard-link and symbolic-link
+  imports, which move no data, now time out after 60 s instead of an hour.
+  Once `lms import` (in a link mode) or `lms ls` has timed out, later calls of
+  that same command in the same run fail at once with an error saying so,
+  instead of each model waiting out its own timeout: ten models used to wait
+  up to 10 hours, now 60 s. `--copy` imports keep their one-hour limit and are
+  always tried. The next `sdl` command asks `lms` again.
+
 ## [0.3.0] - 2026-11-18
 
 ### ⚠️ Behavior changes — read before upgrading
