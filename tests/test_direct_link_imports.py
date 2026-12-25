@@ -404,6 +404,14 @@ def test_lms_home_change_proves_the_folder_again(
     assert len(imports) == 2
 
 
+def test_damaged_home_pointer_does_not_break_a_sync(setup, home):
+    (home / ".lmstudio-home-pointer").write_bytes(b"bad\0path")
+    config, service, imports = setup(3)
+    results = service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
+    assert [result.status for result in results] == ["synced"] * 3
+    assert len(imports) == 1
+
+
 KILLED_SYNC = """
 import os, subprocess, sys
 from pathlib import Path

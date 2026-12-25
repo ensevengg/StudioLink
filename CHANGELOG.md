@@ -17,11 +17,6 @@ All notable changes to StudioLink are documented here. Versions follow
   `lms import`. Copy mode is unchanged. Records of these imports store no
   `lms` command line.
 
-### Fixed
-
-- An empty `.studiolink-transactions/import-*` folder left by a sync killed
-  at the wrong moment is now removed by the next sync or prune.
-
 ## [0.3.0] - 2026-11-18
 
 ### ⚠️ Behavior changes — read before upgrading

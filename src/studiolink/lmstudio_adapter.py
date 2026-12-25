@@ -307,7 +307,7 @@ class LMStudioAdapter:
 def _read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a NUL byte in the pointer's path
         return None
 
 
