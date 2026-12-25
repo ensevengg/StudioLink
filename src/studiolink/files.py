@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import sys
 from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -61,6 +63,29 @@ def matches_identity(path: Path, recorded: tuple[int, int, int, int]) -> bool:
     import. Inode, size and nanosecond mtime at a fixed path still pin the file.
     """
     return identity(path)[1:] == recorded[1:]
+
+
+def clone_or_copy(source: Path, target: Path) -> None:
+    """Copy ``source`` to the new file ``target``, sharing disk blocks if possible.
+
+    On Linux filesystems with reflinks (btrfs, XFS) the copy is a clone: instant,
+    no extra space, and still an independent file that survives changes to or
+    deletion of the source. ``shutil.copyfile`` only clones from Python 3.14 on.
+    Anywhere a clone is refused, an ordinary copy runs and reports real errors.
+    """
+    if sys.platform == "linux":
+        import fcntl
+
+        try:
+            with source.open("rb") as src, target.open("wb") as dst:
+                fcntl.ioctl(dst.fileno(), fcntl.FICLONE, src.fileno())
+        except OSError:
+            # No reflinks here (EXDEV, EOPNOTSUPP, ...); never leave the empty
+            # file behind, and let the ordinary copy report real errors.
+            target.unlink(missing_ok=True)
+        else:
+            return
+    shutil.copyfile(source, target)
 
 
 def equal_contents(left: Path, right: Path) -> bool:
