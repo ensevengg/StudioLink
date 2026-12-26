@@ -89,6 +89,7 @@ class TestReadinessProblems:
         write_blob(config, DIGEST_A, gguf=False)
         model = scan_one(config)
         assert model.readiness is ModelReadiness.INVALID
+        assert model.artifacts[0].readiness is ModelReadiness.INVALID
         assert "blob does not start with GGUF magic bytes" in model.issues
 
     def test_missing_model_layer(self, make_config):

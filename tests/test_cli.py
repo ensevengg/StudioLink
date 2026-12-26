@@ -128,6 +128,16 @@ class TestSyncCommand:
         assert exc.value.code == 2
         assert "not allowed with argument --copy" in err(capsys)
 
+    def test_invalid_request_exits_with_usage_code(
+        self, fake_service, monkeypatch, capsys
+    ):
+        def reject(**kwargs):
+            raise ValueError("provide at least one model name or use --all")
+
+        monkeypatch.setattr(fake_service, "sync", reject)
+        assert cli.main(["sync"]) == 2
+        assert "provide at least one model name" in err(capsys)
+
     def test_sync_passes_arguments_through(self, fake_service):
         assert cli.main(["sync", "llama3:1b", "--dry-run", "--copy"]) == 0
         call = fake_service.calls[-1]

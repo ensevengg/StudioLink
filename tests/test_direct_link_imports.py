@@ -243,6 +243,7 @@ def test_projector_bundles_link_directly(setup, mode):
         write_blob(config, projector)
     results = service.sync(sync_all=True, link_mode=mode)
     assert [result.status for result in results] == ["synced"] * 3
+    assert not any("did not index" in result.message for result in results)
     assert len(imports) == 1
     targets = published(config)
     assert len(targets) == 6

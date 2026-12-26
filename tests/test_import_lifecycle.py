@@ -374,8 +374,11 @@ def test_failed_old_cleanup_can_be_retried_without_new_copy(library, monkeypatch
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", deny_old)
         assert service.sync(sync_all=True, link_mode=LinkMode.COPY)[0].status == "error"
+    new_target = destination(config, service.scan()[0])
+    copied = new_target.stat().st_ino
     assert service.sync(sync_all=True, link_mode=LinkMode.COPY)[0].status == "synced"
     assert len(adapter.calls) == 2
+    assert new_target.stat().st_ino == copied
 
 
 @pytest.mark.parametrize("mode", [LinkMode.HARD_LINK, LinkMode.COPY])
