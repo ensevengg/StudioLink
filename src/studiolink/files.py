@@ -20,6 +20,9 @@ from studiolink.models import (
 
 logger = logging.getLogger("studiolink")
 
+# Where imports are staged, inside LM Studio's models directory.
+TRANSACTIONS = ".studiolink-transactions"
+
 _SHARING_VIOLATION = 32
 _PRIVILEGE_NOT_HELD = 1314
 SYMLINK_REFUSED = (
@@ -412,6 +415,7 @@ class SymlinkReferences:
         # junction pointing back up the tree would loop until paths overflow.
         # Types come from the listing, so files cost no system call each.
         pending = [os.fspath(root)]
+        transactions = os.path.join(root, TRANSACTIONS)
         while pending:
             directory = pending.pop()
             links: list[Path] = []
@@ -425,7 +429,11 @@ class SymlinkReferences:
                             if entry.is_symlink() or entry.is_junction():
                                 links.append(Path(entry.path))
                             elif entry.is_dir(follow_symlinks=False):
-                                subdirs.append(entry.path)
+                                # StudioLink's own work folder holds no links of
+                                # the user, and an unreadable leftover in it must
+                                # not stop every cleanup.
+                                if entry.path != transactions:
+                                    subdirs.append(entry.path)
                         except OSError as exc:
                             self.errors.append(str(exc))
                 if probe is not None:

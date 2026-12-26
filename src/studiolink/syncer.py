@@ -373,13 +373,25 @@ class Syncer:
                         and prior is not None
                         and owns_destination(existing, prior, target)
                     )
-                    # Lost state, or a bundle whose files were only partly
-                    # converted, can be rebuilt from an import with the right
-                    # contents even when its mode differs from the requested one.
-                    if not managed and not any(
-                        healthy_destination(target, blob, candidate)
-                        for candidate in LinkMode
-                    ):
+                    # Lost state, or a new import whose sync failed before it
+                    # was recorded, can be rebuilt from a file with the right
+                    # contents even when its mode differs from the requested
+                    # one. A file that replaced a recorded import is the
+                    # user's own, whatever it holds.
+                    unrecorded = existing is None or (
+                        prior is None
+                        and target
+                        not in self._used_by_others(model.canonical_name, records)
+                    )
+                    recoverable = (
+                        not managed
+                        and unrecorded
+                        and any(
+                            healthy_destination(target, blob, candidate)
+                            for candidate in LinkMode
+                        )
+                    )
+                    if not (managed or recoverable):
                         raise RuntimeError(
                             f"Import destination already exists and is not verified: {target}"
                         )
@@ -488,7 +500,28 @@ class Syncer:
             # it stays tracked until a complete replacement can reclaim it.
             if existing is None or self._targets(existing) <= self._targets(partial):
                 record = partial
+            else:
+                record = self._with_replaced(existing, partial)
         return SyncResult(model=model, status="error", message=message, record=record)
+
+    def _with_replaced(self, existing: SyncRecord, partial: SyncRecord) -> SyncRecord:
+        """``existing``, knowing the files a half-finished conversion replaced.
+
+        Without their new identities, no later sync or prune would recognise
+        them as StudioLink's own.
+        """
+        root = self.config.lmstudio_models_dir
+        replaced = {
+            artifact_destination(partial, artifact, root): artifact
+            for artifact in partial.artifacts
+        }
+        return replace(
+            existing,
+            artifacts=tuple(
+                replaced.get(artifact_destination(existing, artifact, root), artifact)
+                for artifact in existing.artifacts
+            ),
+        )
 
     def _targets(self, record: SyncRecord) -> set[Path]:
         root = self.config.lmstudio_models_dir

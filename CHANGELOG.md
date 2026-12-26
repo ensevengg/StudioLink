@@ -8,21 +8,26 @@ All notable changes to StudioLink are documented here. Versions follow
 ### Changed
 
 - `sdl help` prints the same overview as `sdl --help` instead of its own text.
-  `sdl <command> --help` lists each command's options.
+  That overview now has a few examples, and `sdl sync --help` shows that the
+  three link-mode flags exclude each other.
 - Two link-mode flags together (`--copy --hard-link`) are refused with the
   usual usage message. The exit code is still 2.
 
 ### Fixed
 
-- A vision model whose conversion or re-pull stopped half way, for example on a
-  full disk, no longer fails every later sync with "already exists and is not
-  verified".
+- A sync that stopped half way, for example on a full disk, no longer makes
+  later syncs in another link mode fail with "already exists and is not
+  verified". This covers a vision model with only one of its two files
+  converted, and a re-pull whose new or old files could not be handled.
+  `sdl prune` also removes such half-converted vision models. A file you put
+  in place of an import yourself is still left alone.
 - Copies on exFAT, FAT and some network drives are recognised after the drive
-  is reconnected with new inode numbers. StudioLink compares the contents once
-  and records the new numbers.
+  is reconnected with new inode numbers. StudioLink compares the whole file
+  with Ollama's until the next sync records the new numbers.
 - One leftover import folder that StudioLink cannot read or clean up no longer
-  stops every sync and prune. `sdl doctor` now lists such folders, including
-  ones with an unreadable marker file.
+  stops every sync and prune; it is skipped with a warning. `sdl doctor` now
+  lists such folders, including ones with an unreadable marker file, and
+  reports a `.studiolink-transactions` that is a link or a file.
 - A configuration StudioLink cannot read, such as a path with an unknown
   `~user`, prints an error instead of a traceback.
 

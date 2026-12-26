@@ -13,12 +13,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from studiolink.files import TRANSACTIONS
 from studiolink.models import PruneResult
 from studiolink.state import StateStore
 
 logger = logging.getLogger("studiolink")
 
-TRANSACTIONS = ".studiolink-transactions"
 # errno values meaning "cannot hard-link here" (EPERM: also fs.protected_hardlinks);
 # Windows reports ERROR_INVALID_FUNCTION (1) or ERROR_NOT_SUPPORTED (50) via winerror.
 _NO_HARDLINK_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
