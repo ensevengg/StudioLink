@@ -22,6 +22,15 @@ All notable changes to StudioLink are documented here. Versions follow
   sync, `lms import` proves the folder again. A link that fails falls back to
   `lms import`. Copy mode is unchanged. Records of these imports store no
   `lms` command line.
+- Faster `sdl sync` with vision models: one `lms ls --json` now checks every
+  projector bundle until the sync changes a file in LM Studio's library,
+  instead of one per bundle. A sync where nothing changed launches `lms` once,
+  however many bundles there are. Bundles LM Studio does not index as
+  vision-capable no longer cost 4.5 s and 10 `lms` launches each on every
+  sync: unchanged ones share one wait of up to 4.5 s. Every other bundle
+  (imported, re-pulled, repaired, converted or not yet confirmed) still gets
+  its own check, taken after its files are in place, before any previous
+  files are removed.
 
 ### Fixed
 

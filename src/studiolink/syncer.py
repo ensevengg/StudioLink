@@ -61,6 +61,14 @@ class Syncer:
         self.config = config
         self.lmstudio = lmstudio
         self.state = state
+        self._forget_inventory()
+
+    def _forget_inventory(self) -> None:
+        """Start over after this sync changed files LM Studio could see."""
+        # One `lms ls` answers every bundle checked until the next change, and
+        # bundles checked since that change share one retry budget.
+        self._inventory: tuple[LMStudioModel, ...] | None = None
+        self._inventory_attempts = INVENTORY_ATTEMPTS
 
     def sync(
         self,
@@ -91,6 +99,7 @@ class Syncer:
         dry_run: bool,
         keep_existing_mode: bool = False,
     ) -> list[SyncResult]:
+        self._forget_inventory()
         if not dry_run:
             recover_imports(self.config.lmstudio_models_dir)
         records = self.state.get_all_records()
@@ -234,11 +243,15 @@ class Syncer:
         else:
             # Confirm a bundle before reclaiming the one it replaces, so a
             # bundle LM Studio rejects never costs the previous working one.
+            superseded = existing is not None and not (
+                self._targets(existing) <= self._targets(record)
+            )
+            # Only unchanged, already-synced bundles share an inventory. This
+            # path can reclaim files, so it lists afresh with its own retries.
+            self._forget_inventory()
             result = self._confirm_bundle(model, record, "synced", message)
             if result.status == "error":
-                if existing is not None and not (
-                    self._targets(existing) <= self._targets(record)
-                ):
+                if superseded:
                     # Keep the previous import tracked; a retry adopts the
                     # new files without another copy.
                     return replace(result, record=None)
@@ -306,6 +319,8 @@ class Syncer:
         success = False
         try:
             if not healthy_destination(target, blob, link_mode, target_artifact):
+                # Whatever happens next may change what LM Studio sees here.
+                self._forget_inventory()
                 if target.exists() or target.is_symlink():
                     managed = (
                         existing is not None
@@ -466,7 +481,10 @@ class Syncer:
             if name != record.canonical_name:
                 keep.update(self._targets(other))
                 keep.update(artifact.import_alias_path for artifact in other.artifacts)
-        remove_import(existing, root, self.config.import_staging_dir, keep=keep)
+        try:
+            remove_import(existing, root, self.config.import_staging_dir, keep=keep)
+        finally:
+            self._forget_inventory()
 
     def _confirm_bundle(
         self, model: OllamaModel, record: SyncRecord, status: str, message: str
@@ -495,13 +513,22 @@ class Syncer:
         )
 
     def _vision_bundle_is_indexed(self, record: SyncRecord) -> bool:
-        for attempt in range(INVENTORY_ATTEMPTS):
-            if bundle_is_indexed(
-                record, self.config.lmstudio_models_dir, self.lmstudio.list_models()
-            ):
-                return True
-            if attempt + 1 < INVENTORY_ATTEMPTS:
+        root = self.config.lmstudio_models_dir
+        if self._inventory is not None and bundle_is_indexed(
+            record, root, self._inventory
+        ):
+            return True
+        # Retries are shared with bundles checked since the last file change:
+        # once they are used up, the newest inventory is the answer.
+        while self._inventory_attempts > 0:
+            if self._inventory is not None:
                 time.sleep(INVENTORY_RETRY_DELAY)
+            # A failed `lms ls` raises before the attempt is counted.
+            inventory = self.lmstudio.list_models()
+            self._inventory_attempts -= 1
+            self._inventory = inventory
+            if bundle_is_indexed(record, root, inventory):
+                return True
         return False
 
     def _reuse_copy(
