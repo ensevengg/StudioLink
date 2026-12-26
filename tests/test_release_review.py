@@ -129,6 +129,31 @@ class TestStoreSelection:
         assert report.records_kept == ("llama3:1b",)
         assert report.records_removed == ()
 
+    @pytest.mark.parametrize("mode", list(LinkMode))
+    def test_prune_keeps_imports_whose_store_is_offline(self, library, tmp_path, mode):
+        # An unplugged drive says nothing about whether Ollama still has the
+        # model, and a copy may be the only weights left within reach.
+        config, service, adapter, _, _ = library
+        service.sync(sync_all=True, link_mode=mode)
+        imports = list(config.lmstudio_models_dir.rglob("*.gguf"))
+        assert len(imports) == 1
+        config.ollama_models_dir.rename(tmp_path / "unplugged")
+        store = tmp_path / "second-store"
+        second = replace(
+            config,
+            ollama_models_dir=store,
+            ollama_manifests_dir=store / "manifests",
+            ollama_blobs_dir=store / "blobs",
+        )
+        write_blob(second, DIGEST_B)
+        write_manifest(second, repository="other", digest=DIGEST_B)
+
+        report = StudioLinkService(config=second, lmstudio=adapter).prune()
+
+        assert report.records_kept == ("llama3:1b",)
+        assert list(config.lmstudio_models_dir.rglob("*.gguf")) == imports
+        assert service.state.get_all_records()
+
     def test_prune_removes_once_the_other_store_lost_the_blob(self, library, tmp_path):
         config, service, adapter, manifest, blob = library
         service.sync(sync_all=True, link_mode=LinkMode.COPY)
