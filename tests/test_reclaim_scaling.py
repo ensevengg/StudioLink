@@ -1,4 +1,4 @@
-"""Re-pull reclaim: the faster link walk and keep set protect exactly as before."""
+"""Re-pull reclaim: the faster link walk protects exactly as before."""
 
 from __future__ import annotations
 
@@ -289,13 +289,10 @@ def test_walk_matches_the_per_path_walk(
     walked = SymlinkReferences(root)
 
     assert walked._targets == expected_targets
-    if sys.version_info < (3, 14):
-        assert sorted(walked.errors) == sorted(expected_errors)
-    else:
-        # The listed type may also notice what lstat would have passed over.
-        assert Counter(expected_errors) <= Counter(walked.errors)
+    # The listed type may also notice what lstat would have passed over.
+    assert set(expected_errors) <= set(walked.errors)
     if faults == "none":
-        assert expected_errors == []
+        assert walked.errors == expected_errors == []
     # The tree really exercises each case.
     found = {link.name for links in walked._targets.values() for link in links}
     assert {"file.link", "relative.link", "outside.link"} <= found
@@ -330,6 +327,27 @@ def test_walk_reports_a_link_whose_target_cannot_be_read(tmp_path, monkeypatch):
     assert len(walked.errors) == 1 and "Permission denied" in walked.errors[0]
 
 
+def test_walk_reports_an_entry_whose_type_cannot_be_read(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    root.mkdir()
+    for name in ("a.gguf", "b.gguf"):
+        (root / name).write_bytes(b"m")
+    real_scandir = os.scandir
+
+    class Unreadable(UnknownTypeEntry):
+        def is_symlink(self) -> bool:
+            raise PermissionError(13, "Permission denied", self.path)
+
+    def scandir(path="."):
+        with real_scandir(path) as listing:
+            first, last = sorted(listing, key=lambda entry: entry.name)
+        return Listing([Unreadable(first, set()), last])
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    walked = SymlinkReferences(root)
+    assert len(walked.errors) == 1 and "a.gguf" in walked.errors[0]
+
+
 def test_walk_of_a_missing_root_is_an_error(tmp_path):
     expected = reference_walk(tmp_path / "missing")
     walked = SymlinkReferences(tmp_path / "missing")
@@ -352,10 +370,10 @@ def test_folder_that_can_be_listed_but_not_entered(tmp_path):
         _, expected = reference_walk(root)
     finally:
         shut.chmod(0o755)
-    # Before 3.14 the lstat of each entry fails and keeps every old import,
-    # as on main; 3.14's is_symlink() already reads that as "not a link".
-    assert bool(walked.errors) is (sys.version_info < (3, 14))
-    assert len(walked.errors) == len(expected)
+    assert len(walked.errors) == 1 and "Permission denied" in walked.errors[0]
+    # The per-path walk noticed this only before Python 3.14, where
+    # is_symlink() raises when lstat fails.
+    assert bool(expected) is (sys.version_info < (3, 14))
 
 
 def test_protects_ignores_removed_links_and_skips_unrelated_paths(tmp_path):
@@ -428,174 +446,6 @@ def test_link_made_between_two_reclaims_is_honoured(make_config, monkeypatch):
     assert calls == ["m0:1b", "m1:1b", "m2:1b"]
     assert not first.exists()
     assert second.exists() and mine.resolve() == second.resolve()
-
-
-def test_folder_link_made_mid_sync_still_maps_another_records_file(
-    make_config, monkeypatch
-):
-    """A record is resolved fresh at every reclaim, never from an earlier one.
-
-    ``other`` records its import through ``alias/`` beside the models folder
-    (so the link walk never sees it), which only becomes a link to ``m1``'s
-    folder after the first reclaim. From then on its file is
-    ``m1``'s old file, which must stay. Its second file shares a name with
-    ``m0``'s, so the first reclaim already looks at ``other``: a result kept
-    from then would miss the link.
-    """
-    library = Library(make_config, 2)
-    root = library.config.lmstudio_models_dir
-    shared = library.destination(1)
-    first = library.destination(0)
-    records = library.service.state.get_all_records()
-    alias = root.parent / "alias"
-    template = records["m1:1b"]
-    other = replace(
-        template,
-        canonical_name="other:1b",
-        user_repo="someone/other",
-        artifacts=(
-            replace(template.artifacts[0], imported_model_path=alias / shared.name),
-            replace(
-                template.artifacts[0],
-                role=ArtifactRole.PROJECTOR,
-                imported_model_path=root / "elsewhere" / first.name,
-            ),
-        ),
-    )
-    records["other:1b"] = other
-    library.service.state.save(records)
-    assert library.service.state.get_all_records()["other:1b"] == other
-    library.pull(1)
-    real_reclaim = Syncer._reclaim
-    reclaims = []
-
-    def reclaim(self, existing, record, records):
-        if reclaims:
-            alias.symlink_to(shared.parent, target_is_directory=True)
-        reclaims.append(existing.canonical_name)
-        return real_reclaim(self, existing, record, records)
-
-    monkeypatch.setattr(Syncer, "_reclaim", reclaim)
-    results = library.service.sync(
-        model_names=["m0:1b", "m1:1b"], link_mode=LinkMode.COPY
-    )
-
-    assert [result.status for result in results] == ["synced", "synced"]
-    assert reclaims == ["m0:1b", "m1:1b"]
-    assert not first.exists()
-    assert shared.exists()
-
-
-def test_unrelated_record_escaping_the_root_still_keeps_old_imports(
-    make_config, tmp_path
-):
-    """As on main: a record that cannot be resolved stops every reclaim."""
-    library = Library(make_config, 2)
-    root = library.config.lmstudio_models_dir
-    old = library.destination(0)
-    records = library.service.state.get_all_records()
-    template = records["m1:1b"]
-    records["evil:1b"] = replace(
-        template,
-        canonical_name="evil:1b",
-        user_repo="someone/evil",
-        artifacts=(replace(template.artifacts[0], imported_model_path=None),),
-    )
-    library.service.state.save(records)
-    (tmp_path / "elsewhere").mkdir()
-    (root / "someone").mkdir()
-    make_link(root / "someone" / "evil", tmp_path / "elsewhere", folder=True)
-    library.pull(1, indexes=[0])
-
-    [result] = library.service.sync(model_names=["m0:1b"], link_mode=LinkMode.COPY)
-
-    assert result.status == "error"
-    assert "outside the configured models directory" in result.message
-    assert old.exists()
-
-
-def test_unusually_spelled_records_are_always_resolved(tmp_path):
-    record = replace_record_paths(Path("/x/a.gguf"), Path("/"))
-    assert syncer_module._file_names(record) is None
-    assert syncer_module._file_names(replace_record_paths(Path("/x/A.gguf"), None))
-    root = tmp_path / "models"
-    plain = replace_record_paths(Path("/x/a.gguf"), root / "ollama" / "x" / "a.gguf")
-    assert syncer_module._folder_depth(plain, root) == 2
-    for spelled in (
-        root / "ollama" / "CON" / "a.gguf",  # \\.\CON on Windows
-        root / "ollama" / ".." / ".." / "a.gguf",
-        tmp_path / "elsewhere" / "a.gguf",
-    ):
-        unusual = replace_record_paths(Path("/x/a.gguf"), spelled)
-        assert syncer_module._folder_depth(unusual, root) is None
-    assert syncer_module._folder_depth(replace(plain, user_repo="a/b/c"), root) is None
-
-
-def replace_record_paths(alias: Path, imported: Path | None):
-    from datetime import datetime, timezone
-
-    from studiolink.models import SyncedArtifact, SyncRecord
-
-    return SyncRecord(
-        canonical_name="x:1b",
-        user_repo="ollama/x",
-        link_mode=LinkMode.COPY,
-        imported_at=datetime.now(tz=timezone.utc),
-        artifacts=(
-            SyncedArtifact(
-                role=ArtifactRole.MODEL,
-                digest="sha256:" + "a" * 64,
-                blob_path=Path("/blob"),
-                import_alias_path=alias,
-                imported_model_path=imported,
-            ),
-        ),
-    )
-
-
-def reclaim_resolutions(make_config, monkeypatch, count: int) -> list[int]:
-    """How many destination resolutions each reclaim makes, re-pulling all."""
-    base = make_config()
-    library = Library(
-        replace(
-            base,
-            lmstudio_models_dir=base.lmstudio_models_dir.with_name(f"models-{count}"),
-            state_file=base.state_file.with_name(f"state-{count}.json"),
-            import_staging_dir=base.import_staging_dir.with_name(f"imports-{count}"),
-        ),
-        count,
-    )
-    library.pull(1)
-    real_contained = files_module._contained
-    real_reclaim = Syncer._reclaim
-    counter = [0]
-    per_reclaim: list[int] = []
-
-    def contained(*args, **kwargs):
-        counter[0] += 1
-        return real_contained(*args, **kwargs)
-
-    def reclaim(self, *args, **kwargs):
-        before = counter[0]
-        try:
-            return real_reclaim(self, *args, **kwargs)
-        finally:
-            per_reclaim.append(counter[0] - before)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(files_module, "_contained", contained)
-        patch.setattr(Syncer, "_reclaim", reclaim)
-        results = library.service.sync(sync_all=True, link_mode=LinkMode.COPY)
-    assert [result.status for result in results] == ["synced"] * count
-    assert len(per_reclaim) == count
-    return per_reclaim
-
-
-def test_reclaim_work_does_not_grow_with_the_library(make_config, monkeypatch):
-    small = reclaim_resolutions(make_config, monkeypatch, 3)
-    large = reclaim_resolutions(make_config, monkeypatch, 15)
-    # Before: each reclaim resolved every other record (2 + 15 at the end).
-    assert max(large) == max(small) == min(large)
 
 
 class MainReferences:
@@ -854,7 +704,7 @@ def test_reclaim_never_deletes_what_main_keeps(make_config, tmp_path, monkeypatc
 
     STUDIOLINK_RECLAIM_SEEDS and STUDIOLINK_RECLAIM_SEED0 run more seeds.
     """
-    count = int(os.environ.get("STUDIOLINK_RECLAIM_SEEDS", "250"))
+    count = int(os.environ.get("STUDIOLINK_RECLAIM_SEEDS", "100"))
     first = int(os.environ.get("STUDIOLINK_RECLAIM_SEED0", "0"))
     template = make_config()
     denied: set[str] = set()

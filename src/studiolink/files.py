@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -209,19 +208,10 @@ def remove_empty_parents(path: Path, root: Path) -> None:
 
 
 def remove_import(
-    record: SyncRecord,
-    root: Path,
-    staging: Path,
-    *,
-    keep: set[Path],
-    references: SymlinkReferences | None = None,
+    record: SyncRecord, root: Path, staging: Path, *, keep: set[Path]
 ) -> None:
-    """Remove an import's files, sparing any a user's own symlink still needs.
-
-    ``references`` is a scan the caller made just before, if any.
-    """
-    if references is None:
-        references = symlink_references(root, strict=False)
+    """Remove an import's files, sparing any a user's own symlink still needs."""
+    references = symlink_references(root, strict=False)
     if references.errors:
         # Without a full scan a user's link could go unseen; leave the old
         # import in place rather than risk breaking it.
@@ -264,14 +254,12 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
-def _entry_is_link(entry: os.DirEntry[str]) -> bool:
-    if sys.version_info < (3, 14):
-        # Before 3.14, is_symlink() raises when lstat fails (in a folder that
-        # can be listed but not entered), which keeps the old import; keep it.
-        return _is_link(Path(entry.path))
-    # 3.14 reads a failed lstat as "not a link", so the type the listing
-    # already holds is as cautious and costs no system call.
-    return entry.is_symlink() or entry.is_junction()
+def _check_enterable(entry: str) -> None:
+    """Raise if the folder holding ``entry`` can be listed but not entered."""
+    try:
+        os.lstat(entry)
+    except FileNotFoundError:
+        pass  # Deleted since the listing; the folder itself is fine.
 
 
 def _canonical(path: Path) -> Path:
@@ -301,41 +289,36 @@ class SymlinkReferences:
         def note(exc: OSError) -> None:
             self.errors.append(str(exc))
 
-        # How many folders below the root the shallowest link sits (1: in the
-        # root itself). Paths through shallower folders cannot meet a link.
-        self.shallowest_link: int | None = None
-
-        # os.walk(root, followlinks=False) plus a link test per entry, which
-        # on 3.14 the listed type answers without an lstat. Links,
-        # including junctions, are recorded and never entered; a junction
-        # pointing back up the tree would loop until paths overflow. Anything
-        # os.walk reported is reported here; a failure it passed over (a link
-        # vanishing before its target is read) is an error too.
-        pending: list[tuple[str, int]] = [(os.fspath(root), 1)]
+        # Links, including Windows junctions, are recorded and never entered: a
+        # junction pointing back up the tree would loop until paths overflow.
+        # Types come from the listing, so files cost no system call each.
+        pending = [os.fspath(root)]
         while pending:
-            directory, depth = pending.pop()
+            directory = pending.pop()
             links: list[Path] = []
-            subdirs: list[tuple[str, int]] = []
+            subdirs: list[str] = []
             problems: list[OSError] = []
+            probe: str | None = None
             try:
                 with os.scandir(directory) as entries:
                     for entry in entries:
+                        probe = entry.path
                         try:
-                            if _entry_is_link(entry):
+                            if entry.is_symlink() or entry.is_junction():
                                 links.append(Path(entry.path))
                             elif entry.is_dir(follow_symlinks=False):
-                                subdirs.append((entry.path, depth + 1))
+                                subdirs.append(entry.path)
                         except OSError as exc:
                             problems.append(exc)
+                if probe is not None:
+                    _check_enterable(probe)
             except OSError as exc:
-                # Like os.walk, drop a folder that could not be listed in full;
-                # the error alone already stops any removal.
+                # A folder that could not be read in full; the error alone
+                # already stops any removal.
                 note(exc)
                 continue
             for problem in problems:
                 note(problem)
-            if links and (self.shallowest_link or depth) >= depth:
-                self.shallowest_link = depth
             for link in links:
                 try:
                     target = self._key(link_target(link))

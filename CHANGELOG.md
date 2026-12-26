@@ -5,15 +5,14 @@ All notable changes to StudioLink are documented here. Versions follow
 
 ## [Unreleased]
 
-### Fixed
+### Changed
 
-- Syncing many re-pulled models no longer slows down with the size of the
-  library: clearing out each superseded import used to recheck every other
-  model's files and stat every file in LM Studio's folder. Re-pulling 300
-  models now takes 5.5 s instead of 11 s, and 1000 models 33 s instead of
-  227 s. `sdl prune` with many removed models is faster too. The safety
-  checks are unchanged: LM Studio's folder is still scanned for your own links
-  right before each old import is deleted.
+- Faster cleanup after a re-pull when LM Studio holds many files. The scan for
+  your own links before each old import is deleted, and before `sdl prune`,
+  reads entry types from the folder listing instead of checking every file.
+  It still runs in full right before each deletion.
+- A folder in LM Studio that can be listed but not opened now stops that
+  deletion on every Python version. On Python 3.14 it went unnoticed.
 
 ## [0.3.0] - 2026-11-18
 

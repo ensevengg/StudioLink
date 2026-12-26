@@ -3,14 +3,13 @@ from __future__ import annotations
 import errno
 import logging
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path, PurePath
+from pathlib import Path
 
 from studiolink.config import StudioLinkConfig
 from studiolink.files import (
@@ -21,7 +20,6 @@ from studiolink.files import (
     owns_destination,
     remove_import,
     same_file,
-    symlink_references,
 )
 from studiolink.lmstudio_adapter import LMStudioError
 from studiolink.models import (
@@ -63,10 +61,6 @@ class Syncer:
         self.config = config
         self.lmstudio = lmstudio
         self.state = state
-        # id(record) -> (record, file names, folder depth). Both depend only on
-        # the frozen record and the configured root, never on the disk, so they
-        # cannot go stale; the stored record guards against a reused id.
-        self._spellings: dict[int, tuple[SyncRecord, _Names, int | None]] = {}
 
     def sync(
         self,
@@ -100,7 +94,6 @@ class Syncer:
         if not dry_run:
             recover_imports(self.config.lmstudio_models_dir)
         records = self.state.get_all_records()
-        self._spellings.clear()
         if not dry_run:
             # Fail before importing anything if the old file can't be kept.
             self.state.set_aside_corrupt()
@@ -465,52 +458,15 @@ class Syncer:
         record: SyncRecord,
         records: dict[str, SyncRecord],
     ) -> None:
-        """Remove imports and aliases the new record no longer uses.
-
-        Every other record used to be resolved here, which made re-pulling N
-        models cost N^2 resolves. Now only those that could change the outcome
-        are, fresh as before: remove_import only asks about the old record's
-        own paths, which only a path with the same file name can equal. Every
-        record that could raise, which keeps the old files, is resolved too: a
-        record spelled below the root whose folders are all shallower than any
-        link just found resolves to its own spelling and cannot raise.
-        """
+        """Remove imports and aliases the new record no longer uses."""
         root = self.config.lmstudio_models_dir
-        # Scanned first: the links found decide which records to resolve.
-        references = symlink_references(root, strict=False)
-        link_depth = references.shallowest_link
-        at_risk, _ = self._spelling(existing)
         keep = self._targets(record)
         keep.update(artifact.import_alias_path for artifact in record.artifacts)
         for name, other in records.items():
-            if name == record.canonical_name:
-                continue
-            names, depth = self._spelling(other)
-            if (
-                references.errors
-                or depth is None
-                or (link_depth is not None and link_depth <= depth)
-                or at_risk is None
-                or names is None
-                or not at_risk.isdisjoint(names)
-            ):
+            if name != record.canonical_name:
                 keep.update(self._targets(other))
                 keep.update(artifact.import_alias_path for artifact in other.artifacts)
-        remove_import(
-            existing,
-            root,
-            self.config.import_staging_dir,
-            keep=keep,
-            references=references,
-        )
-
-    def _spelling(self, record: SyncRecord) -> tuple[_Names, int | None]:
-        cached = self._spellings.get(id(record))
-        if cached is None or cached[0] is not record:
-            depth = _folder_depth(record, self.config.lmstudio_models_dir)
-            cached = (record, _file_names(record), depth)
-            self._spellings[id(record)] = cached
-        return cached[1], cached[2]
+        remove_import(existing, root, self.config.import_staging_dir, keep=keep)
 
     def _confirm_bundle(
         self, model: OllamaModel, record: SyncRecord, status: str, message: str
@@ -699,54 +655,3 @@ def _format_import_message(result: ImportResult) -> str:
         if lines:
             return lines[-1]
     return "imported successfully"
-
-
-_Names = frozenset[PurePath] | None
-
-
-def _file_names(record: SyncRecord) -> _Names:
-    """Every file name a destination or alias of ``record`` can end in.
-
-    ``artifact_destination`` keeps the recorded import's name or falls back to
-    the alias name, and resolving only ever changes the folders above it.
-    Names are compared as paths, so they match exactly when full paths could
-    (case-insensitively on Windows). ``None`` means unknown: a path with no
-    name (a damaged record) ends in whatever folder it resolves to.
-    """
-    names: set[PurePath] = set()
-    for artifact in record.artifacts:
-        for path in (artifact.import_alias_path, artifact.imported_model_path):
-            if path is not None:
-                if not path.name:
-                    return None
-                names.add(PurePath(path.name))
-    return frozenset(names)
-
-
-def _folder_depth(record: SyncRecord, root: Path) -> int | None:
-    """How many folders below ``root`` resolving ``record`` passes through.
-
-    ``None`` means it could leave the root without a link: a recorded import
-    spelled elsewhere, ``..``, or a name Windows treats specially.
-    """
-    spelled = [record.user_repo.split("/")]
-    if len(spelled[0]) != 2:
-        return None
-    for artifact in record.artifacts:
-        if artifact.imported_model_path is not None:
-            parent = artifact.imported_model_path.parent
-            try:
-                spelled.append(list(parent.relative_to(root.absolute()).parts))
-            except ValueError:
-                return None
-    if not all(_PLAIN.fullmatch(part) for parts in spelled for part in parts):
-        return None
-    return max(map(len, spelled))
-
-
-# Rules out "", ".", "..", separators, drive letters and streams, and
-# Windows device names (a final CON resolves to \\.\CON).
-_PLAIN = re.compile(
-    r"(?!(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$))(?=.*[^.])[\w.+@ -]+",
-    re.IGNORECASE,
-)
