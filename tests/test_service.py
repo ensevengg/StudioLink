@@ -413,6 +413,9 @@ class TestStatusAndSelection:
         write_manifest(config, digest=DIGEST_A)
         blob = write_blob(config, DIGEST_A)
         record = make_sync_record("llama3:1b", DIGEST_A)
+        (artifact,) = record.artifacts
+        artifact = replace(artifact, import_alias_path=Path("alias.gguf"))
+        record = replace(record, artifacts=(artifact,))
         target = (
             config.lmstudio_models_dir
             / record.user_repo

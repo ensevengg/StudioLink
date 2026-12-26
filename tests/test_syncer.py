@@ -1,8 +1,10 @@
 import errno
 import os
 import types
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from conftest import (
     DIGEST_A,
     DIGEST_B,
@@ -89,6 +91,36 @@ class TestHappyPath:
         assert results[0].status == "synced"
         assert fake.calls[0]["source_path"] == str(model.blob_path)
         assert not config.import_staging_dir.exists()
+        # LM Studio only lists files with this extension.
+        target = results[0].record.imported_model_path
+        assert target.name == f"{model.blob_path.name}.gguf"
+        assert target.samefile(model.blob_path)
+        assert len(fake.list_models()) == 1
+
+    @pytest.mark.parametrize("retry", list(ImportMode))
+    def test_direct_import_without_gguf_extension_is_made_again(
+        self, make_syncer, retry
+    ):
+        # 0.3.0 kept the blob name, so LM Studio never listed the import.
+        syncer, config, fake = make_syncer()
+        write_manifest(config, digest=DIGEST_A)
+        write_blob(config, DIGEST_A)
+        model = scan_models(config)[0]
+        syncer.sync([model], **sync_kwargs(import_mode=ImportMode.DIRECT))
+        record = syncer.state.get_record("llama3:1b")
+        (artifact,) = record.artifacts
+        old = artifact.imported_model_path.with_suffix("")
+        artifact.imported_model_path.rename(old)
+        artifact = replace(artifact, imported_model_path=old)
+        syncer.state.upsert(replace(record, artifacts=(artifact,)))
+        assert fake.list_models() == ()
+
+        result = syncer.sync([model], **sync_kwargs(import_mode=retry))[0]
+
+        assert result.status == "synced"
+        assert not old.exists()
+        assert len(fake.list_models()) == 1
+        assert syncer.sync([model], **sync_kwargs())[0].status == "skipped"
 
 
 class TestProjectorBundle:

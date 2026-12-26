@@ -204,7 +204,7 @@ def test_real_lms_direct_import(real_cli, mode):
     blob, manifest = real_cli.model()
     results = real_cli.run("sync", "--all", "--direct", mode.lms_flag)
     assert results[0]["status"] == "synced"
-    target = real_cli.models / "ollama/fixture" / blob.name
+    target = real_cli.models / "ollama/fixture" / f"{blob.name}.gguf"
     assert target.read_bytes() == blob.read_bytes()
     assert target.is_symlink() == (mode is LinkMode.SYMBOLIC_LINK)
     assert target.samefile(blob) == (mode is not LinkMode.COPY)

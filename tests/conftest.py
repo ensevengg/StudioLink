@@ -210,6 +210,7 @@ class FakeLMStudio:
         user_repo: str,
         link_mode: LinkMode,
         dry_run: bool = False,
+        filename: str | None = None,
     ) -> ImportResult:
         self.calls.append(
             {
@@ -230,7 +231,7 @@ class FakeLMStudio:
             raise subprocess.TimeoutExpired(cmd=["lms"], timeout=3600)
         root = self._root()
         if root is not None and not dry_run:
-            target = root / user_repo / Path(source_path).name
+            target = root / user_repo / (filename or Path(source_path).name)
             target.parent.mkdir(parents=True, exist_ok=True)
             if link_mode is LinkMode.HARD_LINK:
                 os.link(source_path, target)

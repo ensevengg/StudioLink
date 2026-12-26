@@ -254,7 +254,7 @@ class Syncer:
                         destination_path(
                             root,
                             model.import_user_repo,
-                            self._source_path(model, artifact, import_mode).name,
+                            _import_name(model, artifact, import_mode),
                         )
                     )
                     for artifact in sources
@@ -353,7 +353,8 @@ class Syncer:
             )
 
         root = self.config.lmstudio_models_dir
-        target = destination_path(root, model.import_user_repo, alias_path.name)
+        filename = _import_name(model, source, import_mode)
+        target = destination_path(root, model.import_user_repo, filename)
         prior = None
         if existing is not None:
             prior = next(
@@ -422,6 +423,7 @@ class Syncer:
                         user_repo=model.import_user_repo,
                         link_mode=link_mode,
                         dry_run=False,
+                        filename=filename,
                     )
                 if not healthy_destination(
                     target, blob, link_mode, compare_contents=False
@@ -456,13 +458,6 @@ class Syncer:
             imported_identity=identity(target),
         )
         return artifact, import_result
-
-    def _source_path(
-        self, model: OllamaModel, artifact: OllamaArtifact, import_mode: ImportMode
-    ) -> Path:
-        if import_mode is ImportMode.DIRECT and artifact.blob_path is not None:
-            return artifact.blob_path
-        return self.config.import_staging_dir / model.artifact_import_filename(artifact)
 
     def _verified_record(
         self, record: SyncRecord, sources: tuple[OllamaArtifact, ...]
@@ -677,6 +672,15 @@ def bundle_is_indexed(
         item.path.replace("\\", "/").casefold() == expected.casefold() and item.vision
         for item in inventory
     )
+
+
+def _import_name(
+    model: OllamaModel, artifact: OllamaArtifact, import_mode: ImportMode
+) -> str:
+    """The file name an artifact gets in LM Studio, which only lists ``.gguf``."""
+    if import_mode is ImportMode.DIRECT and artifact.blob_path is not None:
+        return f"{artifact.blob_path.name}.gguf"
+    return model.artifact_import_filename(artifact)
 
 
 def _ensure_import_alias(

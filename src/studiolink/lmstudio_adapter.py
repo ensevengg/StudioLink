@@ -132,8 +132,11 @@ class LMStudioAdapter:
         user_repo: str,
         link_mode: LinkMode,
         dry_run: bool = False,
+        filename: str | None = None,
     ) -> ImportResult:
         """Import one file into ``user_repo`` without overwriting anything.
+
+        It is published as ``filename``, or under its own name without one.
 
         The file is staged in a transaction directory, checked, then published.
         Copies always run ``lms import``. A link mode runs ``lms import`` until
@@ -156,7 +159,7 @@ class LMStudioAdapter:
             )
         source = Path(source_path).absolute()
         target = destination_path(
-            self.config.lmstudio_models_dir, user_repo, source.name
+            self.config.lmstudio_models_dir, user_repo, filename or source.name
         )
         if target.exists() or target.is_symlink():
             raise LMStudioError(

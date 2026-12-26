@@ -377,9 +377,11 @@ def is_synced(
                 if models_dir
                 else artifact.imported_model_path
             )
-            if target is None or not intact_destination(
-                target, source, record.link_mode, artifact
-            ):
+            # LM Studio does not list files without this extension; ``--direct``
+            # imports made by 0.3.0 and earlier lack it and are made again.
+            if target is None or target.suffix != ".gguf":
+                return False
+            if not intact_destination(target, source, record.link_mode, artifact):
                 return False
     except (OSError, ValueError):
         return False
