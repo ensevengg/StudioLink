@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Collection
+import sys
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -208,10 +209,19 @@ def remove_empty_parents(path: Path, root: Path) -> None:
 
 
 def remove_import(
-    record: SyncRecord, root: Path, staging: Path, *, keep: set[Path]
+    record: SyncRecord,
+    root: Path,
+    staging: Path,
+    *,
+    keep: set[Path],
+    references: SymlinkReferences | None = None,
 ) -> None:
-    """Remove an import's files, sparing any a user's own symlink still needs."""
-    references = symlink_references(root, strict=False)
+    """Remove an import's files, sparing any a user's own symlink still needs.
+
+    ``references`` is a scan the caller made just before, if any.
+    """
+    if references is None:
+        references = symlink_references(root, strict=False)
     if references.errors:
         # Without a full scan a user's link could go unseen; leave the old
         # import in place rather than risk breaking it.
@@ -254,13 +264,14 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
-def _still_link(path: Path, note: Callable[[OSError], None]) -> bool:
-    """The per-path link check, noting any error it raises."""
-    try:
-        return _is_link(path)
-    except OSError as exc:
-        note(exc)
-        return False
+def _entry_is_link(entry: os.DirEntry[str]) -> bool:
+    if sys.version_info < (3, 14):
+        # Before 3.14, is_symlink() raises when lstat fails (in a folder that
+        # can be listed but not entered), which keeps the old import; keep it.
+        return _is_link(Path(entry.path))
+    # 3.14 reads a failed lstat as "not a link", so the type the listing
+    # already holds is as cautious and costs no system call.
+    return entry.is_symlink() or entry.is_junction()
 
 
 def _canonical(path: Path) -> Path:
@@ -290,20 +301,32 @@ class SymlinkReferences:
         def note(exc: OSError) -> None:
             self.errors.append(str(exc))
 
-        # The same traversal, links and errors as
-        # os.walk(root, followlinks=False, onerror=note) with an lstat of every
-        # entry, but the type comes from the directory entry, so files cost
-        # no system call. Folders are visited in os.walk's order.
-        pending = [os.fspath(root)]
+        # How many folders below the root the shallowest link sits (1: in the
+        # root itself). Paths through shallower folders cannot meet a link.
+        self.shallowest_link: int | None = None
+
+        # os.walk(root, followlinks=False) plus a link test per entry, which
+        # on 3.14 the listed type answers without an lstat. Links,
+        # including junctions, are recorded and never entered; a junction
+        # pointing back up the tree would loop until paths overflow. Anything
+        # os.walk reported is reported here; a failure it passed over (a link
+        # vanishing before its target is read) is an error too.
+        pending: list[tuple[str, int]] = [(os.fspath(root), 1)]
         while pending:
-            directory = pending.pop()
+            directory, depth = pending.pop()
             links: list[Path] = []
-            subdirs: list[str] = []
+            subdirs: list[tuple[str, int]] = []
             problems: list[OSError] = []
             try:
                 with os.scandir(directory) as entries:
                     for entry in entries:
-                        self._classify(entry, links, subdirs, problems.append)
+                        try:
+                            if _entry_is_link(entry):
+                                links.append(Path(entry.path))
+                            elif entry.is_dir(follow_symlinks=False):
+                                subdirs.append((entry.path, depth + 1))
+                        except OSError as exc:
+                            problems.append(exc)
             except OSError as exc:
                 # Like os.walk, drop a folder that could not be listed in full;
                 # the error alone already stops any removal.
@@ -311,50 +334,16 @@ class SymlinkReferences:
                 continue
             for problem in problems:
                 note(problem)
+            if links and (self.shallowest_link or depth) >= depth:
+                self.shallowest_link = depth
             for link in links:
                 try:
                     target = self._key(link_target(link))
                 except OSError as exc:
-                    # Gone or replaced since the listing: decide as the
-                    # per-path check did, which looked first and read second.
-                    if _still_link(link, note):
-                        note(exc)
+                    note(exc)
                     continue
                 self._targets.setdefault(target, set()).add(link)
             pending.extend(reversed(subdirs))
-
-    @staticmethod
-    def _classify(
-        entry: os.DirEntry[str],
-        links: list[Path],
-        subdirs: list[str],
-        note: Callable[[OSError], None],
-    ) -> None:
-        """Sort one entry into a link to record or a real folder to enter.
-
-        Links (symlinks and Windows junctions) are recorded and never entered:
-        os.walk skips symlinked folders, and a junction pointing back up the
-        tree would loop until paths overflow. When the entry's cached type is
-        unavailable (``DT_UNKNOWN`` falls back to an lstat that may fail),
-        decide exactly as the per-path checks did.
-        """
-        try:
-            if entry.is_symlink() or entry.is_junction():
-                links.append(Path(entry.path))
-            elif entry.is_dir(follow_symlinks=False):
-                subdirs.append(entry.path)
-            return
-        except OSError:
-            pass
-        path = Path(entry.path)
-        try:
-            is_dir = entry.is_dir()
-        except OSError:
-            is_dir = False
-        if _still_link(path, note):
-            links.append(path)
-        elif is_dir and not os.path.islink(path) and not path.is_junction():
-            subdirs.append(entry.path)
 
     def protects(self, path: Path, *, removed: Collection[Path] = ()) -> bool:
         """Whether a link that still exists depends on ``path``.

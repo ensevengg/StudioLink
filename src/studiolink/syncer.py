@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,6 +21,7 @@ from studiolink.files import (
     owns_destination,
     remove_import,
     same_file,
+    symlink_references,
 )
 from studiolink.lmstudio_adapter import LMStudioError
 from studiolink.models import (
@@ -61,10 +63,10 @@ class Syncer:
         self.config = config
         self.lmstudio = lmstudio
         self.state = state
-        # id(record) -> (record, _file_names(record)). Names depend only on the
-        # frozen record, never on the filesystem, so they cannot go stale; the
-        # stored record guards against a reused id.
-        self._names: dict[int, tuple[SyncRecord, frozenset[PurePath] | None]] = {}
+        # id(record) -> (record, file names, folder depth). Both depend only on
+        # the frozen record and the configured root, never on the disk, so they
+        # cannot go stale; the stored record guards against a reused id.
+        self._spellings: dict[int, tuple[SyncRecord, _Names, int | None]] = {}
 
     def sync(
         self,
@@ -98,7 +100,7 @@ class Syncer:
         if not dry_run:
             recover_imports(self.config.lmstudio_models_dir)
         records = self.state.get_all_records()
-        self._names.clear()
+        self._spellings.clear()
         if not dry_run:
             # Fail before importing anything if the old file can't be kept.
             self.state.set_aside_corrupt()
@@ -465,28 +467,50 @@ class Syncer:
     ) -> None:
         """Remove imports and aliases the new record no longer uses.
 
-        remove_import only asks whether the old record's own destinations and
-        aliases are kept, and a kept path can only equal one with the same
-        file name. So only records sharing a file name with the old one are
-        resolved, fresh as before; the rest cannot protect anything here.
+        Every other record used to be resolved here, which made re-pulling N
+        models cost N^2 resolves. Now only those that could change the outcome
+        are, fresh as before: remove_import only asks about the old record's
+        own paths, which only a path with the same file name can equal. Every
+        record that could raise, which keeps the old files, is resolved too: a
+        record spelled below the root whose folders are all shallower than any
+        link just found resolves to its own spelling and cannot raise.
         """
         root = self.config.lmstudio_models_dir
-        at_risk = self._file_names(existing)
+        # Scanned first: the links found decide which records to resolve.
+        references = symlink_references(root, strict=False)
+        link_depth = references.shallowest_link
+        at_risk, _ = self._spelling(existing)
         keep = self._targets(record)
         keep.update(artifact.import_alias_path for artifact in record.artifacts)
         for name, other in records.items():
-            if name != record.canonical_name and _may_share(
-                at_risk, self._file_names(other)
+            if name == record.canonical_name:
+                continue
+            names, depth = self._spelling(other)
+            if (
+                references.errors
+                or depth is None
+                or (link_depth is not None and link_depth <= depth)
+                or at_risk is None
+                or names is None
+                or not at_risk.isdisjoint(names)
             ):
                 keep.update(self._targets(other))
                 keep.update(artifact.import_alias_path for artifact in other.artifacts)
-        remove_import(existing, root, self.config.import_staging_dir, keep=keep)
+        remove_import(
+            existing,
+            root,
+            self.config.import_staging_dir,
+            keep=keep,
+            references=references,
+        )
 
-    def _file_names(self, record: SyncRecord) -> frozenset[PurePath] | None:
-        cached = self._names.get(id(record))
+    def _spelling(self, record: SyncRecord) -> tuple[_Names, int | None]:
+        cached = self._spellings.get(id(record))
         if cached is None or cached[0] is not record:
-            cached = self._names[id(record)] = (record, _file_names(record))
-        return cached[1]
+            depth = _folder_depth(record, self.config.lmstudio_models_dir)
+            cached = (record, _file_names(record), depth)
+            self._spellings[id(record)] = cached
+        return cached[1], cached[2]
 
     def _confirm_bundle(
         self, model: OllamaModel, record: SyncRecord, status: str, message: str
@@ -677,7 +701,10 @@ def _format_import_message(result: ImportResult) -> str:
     return "imported successfully"
 
 
-def _file_names(record: SyncRecord) -> frozenset[PurePath] | None:
+_Names = frozenset[PurePath] | None
+
+
+def _file_names(record: SyncRecord) -> _Names:
     """Every file name a destination or alias of ``record`` can end in.
 
     ``artifact_destination`` keeps the recorded import's name or falls back to
@@ -688,17 +715,38 @@ def _file_names(record: SyncRecord) -> frozenset[PurePath] | None:
     """
     names: set[PurePath] = set()
     for artifact in record.artifacts:
-        paths = [artifact.import_alias_path, artifact.imported_model_path]
-        for path in paths:
-            if path is None:
-                continue
-            if not path.name:
-                return None
-            names.add(PurePath(path.name))
+        for path in (artifact.import_alias_path, artifact.imported_model_path):
+            if path is not None:
+                if not path.name:
+                    return None
+                names.add(PurePath(path.name))
     return frozenset(names)
 
 
-def _may_share(
-    left: frozenset[PurePath] | None, right: frozenset[PurePath] | None
-) -> bool:
-    return left is None or right is None or not left.isdisjoint(right)
+def _folder_depth(record: SyncRecord, root: Path) -> int | None:
+    """How many folders below ``root`` resolving ``record`` passes through.
+
+    ``None`` means it could leave the root without a link: a recorded import
+    spelled elsewhere, ``..``, or a name Windows treats specially.
+    """
+    spelled = [record.user_repo.split("/")]
+    if len(spelled[0]) != 2:
+        return None
+    for artifact in record.artifacts:
+        if artifact.imported_model_path is not None:
+            parent = artifact.imported_model_path.parent
+            try:
+                spelled.append(list(parent.relative_to(root.absolute()).parts))
+            except ValueError:
+                return None
+    if not all(_PLAIN.fullmatch(part) for parts in spelled for part in parts):
+        return None
+    return max(map(len, spelled))
+
+
+# Rules out "", ".", "..", separators, drive letters and streams, and
+# Windows device names (a final CON resolves to \\.\CON).
+_PLAIN = re.compile(
+    r"(?!(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$))(?=.*[^.])[\w.+@ -]+",
+    re.IGNORECASE,
+)
