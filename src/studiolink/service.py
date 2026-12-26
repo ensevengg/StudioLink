@@ -202,16 +202,20 @@ class StudioLinkService:
             # A model missing from this store whose blob still exists in
             # another one means StudioLink is looking at the wrong store (e.g.
             # an empty system-service store next to the user's own); deleting
-            # its imports would be wrong.
+            # its imports would be wrong. The same goes for a store that can't
+            # be read, like one on an unplugged drive: it may still have the
+            # model, and the import may be the only copy within reach.
             for artifact in record.artifacts:
+                store = artifact.blob_path.parent
                 try:
-                    if (
-                        artifact.blob_path.parent.resolve() != blobs_dir
-                        and artifact.blob_path.is_file()
+                    if store.resolve() == blobs_dir:
+                        continue
+                    if artifact.blob_path.is_file() or not os.access(
+                        store, os.R_OK | os.X_OK
                     ):
                         return True
                 except OSError:
-                    continue
+                    return True
             return False
 
         kept = sorted(
