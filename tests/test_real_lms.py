@@ -213,3 +213,18 @@ def test_real_lms_direct_import(real_cli, mode):
     real_cli.run("prune")
     assert not target.exists() and not target.is_symlink()
     assert blob.is_file()
+
+
+@pytest.mark.parametrize("mode", [LinkMode.HARD_LINK, LinkMode.SYMBOLIC_LINK])
+def test_real_lms_several_models_one_launch_verifies_the_rest(real_cli, mode):
+    # The first import runs the real lms; the rest are linked directly.
+    blobs = [real_cli.model(tag=f"t{i}", payload=bytes([i]))[0] for i in range(3)]
+    results = real_cli.run("sync", "--all", mode.lms_flag)
+    assert [row["status"] for row in results] == ["synced"] * 3
+    targets = sorted(real_cli.models.rglob("*.gguf"))
+    assert len(targets) == 3
+    for target in targets:
+        assert target.is_symlink() == (mode is LinkMode.SYMBOLIC_LINK)
+        assert any(target.samefile(blob) for blob in blobs)
+    assert all(row["synced"] for row in real_cli.run("status"))
+    assert not list((real_cli.models / ".studiolink-transactions").iterdir())

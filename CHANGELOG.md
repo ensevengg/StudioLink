@@ -7,6 +7,21 @@ All notable changes to StudioLink are documented here. Versions follow
 
 ### Changed
 
+- Faster cleanup after a re-pull when LM Studio holds many files. The scan for
+  your own links before each old import is deleted, and before `sdl prune`,
+  reads entry types from the folder listing instead of checking every file.
+  It still runs in full right before each deletion.
+- A folder in LM Studio that can be listed but not opened now stops that
+  deletion on every Python version. On Python 3.14 it went unnoticed.
+- Faster first sync with `--hard-link` and `--symbolic-link` (the default
+  modes). Each sync still runs `lms import` until one import of a link mode
+  leaves exactly the link StudioLink would make, and nothing else, where
+  StudioLink expects it; StudioLink then creates the remaining links itself
+  instead of launching `lms` for every file (about 0.15 s each, more on a cold
+  or slow machine). If LM Studio's home pointer or settings change during the
+  sync, `lms import` proves the folder again. A link that fails falls back to
+  `lms import`. Copy mode is unchanged. Records of these imports store no
+  `lms` command line.
 - Faster `sdl sync` with vision models: one `lms ls --json` now checks every
   projector bundle until the sync changes a file in LM Studio's library,
   instead of one per bundle. A sync where nothing changed launches `lms` once,
@@ -16,6 +31,34 @@ All notable changes to StudioLink are documented here. Versions follow
   (imported, re-pulled, repaired, converted or not yet confirmed) still gets
   its own check, taken after its files are in place, before any previous
   files are removed.
+
+### Fixed
+
+- `sdl prune` no longer deletes imports made from another Ollama store when
+  that store can't be read, for example because its drive is unplugged. It
+  treated their models as deleted from Ollama; with `--copy` the import could
+  be the only copy left.
+- Hard-linked imports are no longer mistaken for someone else's file after
+  another Ollama model reuses the same weights (for example a custom model made
+  with `ollama create`). Ollama updates the file's modification time then, which
+  made `sdl sync` fail with "Refusing to remove a changed or unverified import"
+  after a re-pull and made `sdl prune` leave the old model behind.
+- Faster startup. Every command starts about 10 ms sooner. `sdl help` and
+  `sdl upgrade` no longer read the configuration. With
+  `STUDIOLINK_OLLAMA_MODELS_DIR` or `OLLAMA_MODELS` set, StudioLink no longer
+  asks systemd where Ollama keeps its models, so a slow or hung `systemctl`
+  (up to 5 s) no longer delays every command.
+- On Linux with Python 3.12 or 3.13, rebuilding an existing import as a copy
+  (for example `sdl sync --all --copy` after a hard-link sync) clones the file
+  on btrfs and XFS instead of writing every byte again, saving the time and
+  disk space of a second copy. Other filesystems and platforms copy as before.
+- A hung `lms` no longer blocks a sync for hours. Hard-link and symbolic-link
+  imports, which move no data, now time out after 60 s instead of an hour.
+  Once `lms import` (in a link mode) or `lms ls` has timed out, later calls of
+  that same command in the same run fail at once with an error saying so,
+  instead of each model waiting out its own timeout: ten models used to wait
+  up to 10 hours, now 60 s. `--copy` imports keep their one-hour limit and are
+  always tried. The next `sdl` command asks `lms` again.
 
 ## [0.3.0] - 2026-11-18
 

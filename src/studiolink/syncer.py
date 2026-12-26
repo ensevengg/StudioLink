@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import logging
 import os
-import shutil
 import subprocess
 import tempfile
 import time
@@ -14,6 +13,7 @@ from pathlib import Path
 from studiolink.config import StudioLinkConfig
 from studiolink.files import (
     artifact_destination,
+    clone_or_copy,
     destination_path,
     healthy_destination,
     identity,
@@ -578,7 +578,7 @@ class Syncer:
             elif mode is LinkMode.SYMBOLIC_LINK:
                 temporary.symlink_to(source.absolute())
             elif not self._reuse_copy(blob, digest, records, temporary):
-                shutil.copyfile(source, temporary)
+                clone_or_copy(source, temporary)
             os.replace(temporary, target)
 
     def _ensure_import_alias(

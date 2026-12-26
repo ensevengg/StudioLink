@@ -6,7 +6,7 @@ import logging
 import re
 import subprocess
 import sys
-import urllib.request
+from collections.abc import Callable
 from datetime import timezone
 
 from studiolink import __version__
@@ -126,14 +126,14 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Check for and install newer StudioLink version.",
     )
-    upgrade_parser.set_defaults(func=run_upgrade)
+    upgrade_parser.set_defaults(func=run_upgrade, needs_service=False)
 
     help_parser = subparsers.add_parser(
         "help",
         parents=[common],
         help="Show the full command reference.",
     )
-    help_parser.set_defaults(func=run_help)
+    help_parser.set_defaults(func=run_help, needs_service=False)
     return parser
 
 
@@ -152,6 +152,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(args_list)
     _configure_logging(getattr(args, "verbose", False))
 
+    # help and upgrade never touch the libraries, so they skip building the
+    # service (and its configuration probes, such as `systemctl show`).
+    if not getattr(args, "needs_service", True):
+        return _run_command(args, lambda: args.func(args))
+
     service = StudioLinkService()
     logger.debug("Configuration loaded:")
     logger.debug(
@@ -162,8 +167,12 @@ def main(argv: list[str] | None = None) -> int:
     logger.debug("  Ollama blobs: %s", service.config.ollama_blobs_dir)
     logger.debug("  LM Studio models: %s", service.config.lmstudio_models_dir)
     logger.debug("  State file: %s", service.config.state_file)
+    return _run_command(args, lambda: args.func(args, service))
+
+
+def _run_command(args: argparse.Namespace, command: Callable[[], int]) -> int:
     try:
-        return int(args.func(args, service))
+        return int(command())
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -278,8 +287,9 @@ def run_prune(args: argparse.Namespace, service: StudioLinkService) -> int:
     verb = "Would remove" if report.dry_run else "Removed"
     if report.records_kept:
         print(
-            f"Kept {len(report.records_kept)} import(s) whose weights still exist "
-            f"outside {service.config.ollama_blobs_dir}: "
+            f"Kept {len(report.records_kept)} import(s) from an Ollama store other "
+            f"than {service.config.ollama_blobs_dir} that still has their weights or "
+            "can't be read: "
             + ", ".join(report.records_kept)
             + ". If Ollama moved, set STUDIOLINK_OLLAMA_MODELS_DIR to its store."
         )
@@ -305,7 +315,9 @@ def run_prune(args: argparse.Namespace, service: StudioLinkService) -> int:
     return 1 if failed else 0
 
 
-def run_upgrade(args: argparse.Namespace, service: StudioLinkService) -> int:
+def run_upgrade(args: argparse.Namespace) -> int:
+    import urllib.request
+
     try:
         url = "https://pypi.org/pypi/studiolink/json"
         with urllib.request.urlopen(url, timeout=10) as resp:
@@ -365,7 +377,7 @@ def _version_tuple(version: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def run_help(args: argparse.Namespace, service: StudioLinkService) -> int:
+def run_help(args: argparse.Namespace) -> int:
     help_text = """StudioLink - Sync Ollama-downloaded GGUF models into LM Studio.
 
 Available Commands:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import sys
 from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -63,6 +65,30 @@ def matches_identity(path: Path, recorded: tuple[int, int, int, int]) -> bool:
     return identity(path)[1:] == recorded[1:]
 
 
+def clone_or_copy(source: Path, target: Path) -> None:
+    """Copy ``source`` to the new file ``target``, sharing disk blocks if possible.
+
+    On Linux filesystems with reflinks (btrfs, XFS) the copy is a clone: instant,
+    no extra space, and still an independent file that survives changes to or
+    deletion of the source. ``shutil.copyfile`` only clones from Python 3.14 on.
+    Anywhere a clone is refused, an ordinary copy runs and reports real errors.
+    """
+    if sys.platform == "linux":
+        import fcntl
+
+        try:
+            with source.open("rb") as src, target.open("wb") as dst:
+                fcntl.ioctl(dst.fileno(), fcntl.FICLONE, src.fileno())
+        except (AttributeError, OSError):
+            # No reflinks here (EXDEV, EOPNOTSUPP, ...), or a Python built
+            # without FICLONE; never leave the empty file behind, and let the
+            # ordinary copy report real errors.
+            target.unlink(missing_ok=True)
+        else:
+            return
+    shutil.copyfile(source, target)
+
+
 def equal_contents(left: Path, right: Path) -> bool:
     """Compare without allocating model-sized buffers or writing more copies."""
     try:
@@ -115,12 +141,39 @@ def artifact_destination(
     return destination_path(root, record.user_repo, artifact.import_alias_path.name)
 
 
+def _is_retimed_hard_link(
+    record: SyncRecord, artifact: SyncedArtifact, path: Path
+) -> bool:
+    """Whether only the modification time of a hard-linked import changed.
+
+    Ollama updates a blob's modification time when another model reuses it, and
+    a hard-linked import is that same file. Accept the new time only while the
+    recorded file is still linked to the staging alias or the blob; the alias
+    outlives a blob Ollama deleted.
+    """
+    from studiolink.models import LinkMode
+
+    if (
+        record.link_mode is not LinkMode.HARD_LINK
+        or artifact.imported_identity is None
+        or path.is_symlink()
+        or identity(path)[1:3] != artifact.imported_identity[1:3]
+    ):
+        return False
+    return any(
+        same_file(path, source)
+        for source in (artifact.import_alias_path, artifact.blob_path)
+    )
+
+
 def owns_destination(record: SyncRecord, artifact: SyncedArtifact, path: Path) -> bool:
     from studiolink.models import LinkMode
 
     try:
         if artifact.imported_identity is not None:
-            return matches_identity(path, artifact.imported_identity)
+            return matches_identity(
+                path, artifact.imported_identity
+            ) or _is_retimed_hard_link(record, artifact, path)
         # Legacy records have no file identity. Require evidence before removal.
         if path.is_symlink():
             return link_target(path) == artifact.import_alias_path.absolute()
@@ -254,6 +307,14 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
+def _check_enterable(entry: str) -> None:
+    """Raise if the folder holding ``entry`` can be listed but not entered."""
+    try:
+        os.lstat(entry)
+    except FileNotFoundError:
+        pass  # Deleted since the listing; the folder itself is fine.
+
+
 def _canonical(path: Path) -> Path:
     """One spelling per entry: real parent directory plus the entry's own name.
 
@@ -281,18 +342,44 @@ class SymlinkReferences:
         def note(exc: OSError) -> None:
             self.errors.append(str(exc))
 
-        for directory, dirs, files in os.walk(root, onerror=note):
-            for name in (*dirs, *files):
-                path = Path(directory) / name
+        # Links, including Windows junctions, are recorded and never entered: a
+        # junction pointing back up the tree would loop until paths overflow.
+        # Types come from the listing, so files cost no system call each.
+        pending = [os.fspath(root)]
+        while pending:
+            directory = pending.pop()
+            links: list[Path] = []
+            subdirs: list[str] = []
+            problems: list[OSError] = []
+            probe: str | None = None
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        probe = entry.path
+                        try:
+                            if entry.is_symlink() or entry.is_junction():
+                                links.append(Path(entry.path))
+                            elif entry.is_dir(follow_symlinks=False):
+                                subdirs.append(entry.path)
+                        except OSError as exc:
+                            problems.append(exc)
+                if probe is not None:
+                    _check_enterable(probe)
+            except OSError as exc:
+                # A folder that could not be read in full; the error alone
+                # already stops any removal.
+                note(exc)
+                continue
+            for problem in problems:
+                note(problem)
+            for link in links:
                 try:
-                    if _is_link(path):
-                        target = self._key(link_target(path))
-                        self._targets.setdefault(target, set()).add(path)
+                    target = self._key(link_target(link))
                 except OSError as exc:
                     note(exc)
-            # os.walk skips symlinked folders but enters Windows junctions;
-            # one pointing back up the tree would loop until paths overflow.
-            dirs[:] = [d for d in dirs if not Path(directory, d).is_junction()]
+                    continue
+                self._targets.setdefault(target, set()).add(link)
+            pending.extend(reversed(subdirs))
 
     def protects(self, path: Path, *, removed: Collection[Path] = ()) -> bool:
         """Whether a link that still exists depends on ``path``.
@@ -300,7 +387,6 @@ class SymlinkReferences:
         A link to a directory that holds ``path`` counts too, as long as that
         directory is below the models root.
         """
-        gone = {self._key(p) for p in removed}
         key = self._key(path)
         candidates = [key]
         candidates.extend(
@@ -308,11 +394,17 @@ class SymlinkReferences:
             for parent in key.parents
             if parent != self.root and parent.is_relative_to(self.root)
         )
-        return any(
-            self._key(link) not in gone and _is_link(link)
+        links = [
+            link
             for candidate in candidates
             for link in self._targets.get(candidate, ())
-        )
+        ]
+        if not links:
+            return False
+        # Only spelled out when a link is involved: prune passes a set of
+        # removed paths that grows with every file it deletes.
+        gone = {self._key(p) for p in removed}
+        return any(self._key(link) not in gone and _is_link(link) for link in links)
 
     def _key(self, path: Path) -> Path:
         # Cached: prune asks about a growing set of removed paths per call.
