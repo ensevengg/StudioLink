@@ -308,8 +308,9 @@ def remove_import(
 def open_elsewhere(path: Path) -> bool:
     """Whether another program holds ``path`` open so that it cannot be deleted.
 
-    Only Windows refuses that, and for every hard link to the open file. Asking
-    first keeps a sync or prune from stopping halfway through a model's files.
+    Only Windows refuses that, and only for the hard link that was opened, so
+    Ollama using its blob does not count. Asking first keeps a sync or prune
+    from stopping halfway through a model's files.
     """
     if os.name != "nt":
         return False

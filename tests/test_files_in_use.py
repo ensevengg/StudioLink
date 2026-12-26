@@ -92,18 +92,24 @@ def test_prune_keeps_a_whole_bundle_while_one_file_is_in_use(library, held_open)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows locks open files")
-def test_an_open_file_blocks_deleting_every_hard_link_to_it(tmp_path):
-    path, link = tmp_path / "blob", tmp_path / "import.gguf"
-    path.write_bytes(b"GGUF")
-    os.link(path, link)
+def test_the_check_agrees_with_what_windows_lets_us_delete(tmp_path):
+    blob, link = tmp_path / "blob", tmp_path / "import.gguf"
+    blob.write_bytes(b"GGUF")
+    os.link(blob, link)
     before = link.stat()
-    with path.open("rb"):
+    with link.open("rb"):
         assert open_elsewhere(link)
         with pytest.raises(PermissionError):
             link.unlink()
     assert not open_elsewhere(link)
-    assert link.stat().st_mtime_ns == before.st_mtime_ns
-    assert not open_elsewhere(tmp_path / "missing")
+    after = link.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    # Opened through its other name, say by Ollama, the import can still go.
+    with blob.open("rb"):
+        assert not open_elsewhere(link)
+        link.unlink()
+    assert not link.exists() and blob.exists()
+    assert not open_elsewhere(link)
 
 
 def windows_error(winerror, *paths):
