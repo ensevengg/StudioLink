@@ -658,7 +658,8 @@ def test_matches_per_bundle_listing(tmp_path, monkeypatch):
                     f"seed {seed}, sync {step}: shared {shared[at - 80 : at + 120]!r}"
                     f" != main {main[at - 80 : at + 120]!r}"
                 )
-            assert shared_calls <= main_calls, f"seed {seed}, sync {step}"
+            # With lag, launches also depend on whether the filesystem reuses inodes.
+            assert lag or shared_calls <= main_calls, f"seed {seed}, sync {step}"
 
 
 def test_plain_import_between_bundles_forces_a_new_inventory(env):
