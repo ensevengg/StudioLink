@@ -3,7 +3,7 @@
 All notable changes to StudioLink are documented here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.1] - Unreleased
+## [0.3.1] - 2026-12-27
 
 ### Changed
 
