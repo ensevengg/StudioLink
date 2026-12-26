@@ -5,6 +5,15 @@ All notable changes to StudioLink are documented here. Versions follow
 
 ## [Unreleased]
 
+### Changed
+
+- Faster cleanup after a re-pull when LM Studio holds many files. The scan for
+  your own links before each old import is deleted, and before `sdl prune`,
+  reads entry types from the folder listing instead of checking every file.
+  It still runs in full right before each deletion.
+- A folder in LM Studio that can be listed but not opened now stops that
+  deletion on every Python version. On Python 3.14 it went unnoticed.
+
 ### Fixed
 
 - `sdl prune` no longer deletes imports made from another Ollama store when

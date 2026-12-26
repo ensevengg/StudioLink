@@ -379,14 +379,18 @@ class TestReclaimKeepsUserSymlinkTargets:
         config, service, _, _, _ = library
         service.sync(sync_all=True, link_mode=LinkMode.COPY)
         old = next(config.lmstudio_models_dir.rglob("*.gguf"))
-        real_walk = files_module.os.walk
+        locked = config.lmstudio_models_dir / "someone-else" / "locked"
+        locked.mkdir(parents=True)
+        real_scandir = files_module.os.scandir
 
-        def walk(top, onerror=None, **kwargs):
-            if Path(top) == config.lmstudio_models_dir and onerror is not None:
-                onerror(PermissionError(13, "Permission denied", f"{top}/locked"))
-            yield from real_walk(top, onerror=onerror, **kwargs)
+        def scandir(path="."):
+            # A folder deep in the library that cannot be listed, as with
+            # chmod 000 (which root and Windows ignore, so it is simulated).
+            if Path(path) == locked:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_scandir(path)
 
-        monkeypatch.setattr(files_module.os, "walk", walk)
+        monkeypatch.setattr(files_module.os, "scandir", scandir)
         self.repull(config)
 
         assert service.sync(sync_all=True)[0].status == "synced"

@@ -281,6 +281,14 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
+def _check_enterable(entry: str) -> None:
+    """Raise if the folder holding ``entry`` can be listed but not entered."""
+    try:
+        os.lstat(entry)
+    except FileNotFoundError:
+        pass  # Deleted since the listing; the folder itself is fine.
+
+
 def _canonical(path: Path) -> Path:
     """One spelling per entry: real parent directory plus the entry's own name.
 
@@ -308,18 +316,44 @@ class SymlinkReferences:
         def note(exc: OSError) -> None:
             self.errors.append(str(exc))
 
-        for directory, dirs, files in os.walk(root, onerror=note):
-            for name in (*dirs, *files):
-                path = Path(directory) / name
+        # Links, including Windows junctions, are recorded and never entered: a
+        # junction pointing back up the tree would loop until paths overflow.
+        # Types come from the listing, so files cost no system call each.
+        pending = [os.fspath(root)]
+        while pending:
+            directory = pending.pop()
+            links: list[Path] = []
+            subdirs: list[str] = []
+            problems: list[OSError] = []
+            probe: str | None = None
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        probe = entry.path
+                        try:
+                            if entry.is_symlink() or entry.is_junction():
+                                links.append(Path(entry.path))
+                            elif entry.is_dir(follow_symlinks=False):
+                                subdirs.append(entry.path)
+                        except OSError as exc:
+                            problems.append(exc)
+                if probe is not None:
+                    _check_enterable(probe)
+            except OSError as exc:
+                # A folder that could not be read in full; the error alone
+                # already stops any removal.
+                note(exc)
+                continue
+            for problem in problems:
+                note(problem)
+            for link in links:
                 try:
-                    if _is_link(path):
-                        target = self._key(link_target(path))
-                        self._targets.setdefault(target, set()).add(path)
+                    target = self._key(link_target(link))
                 except OSError as exc:
                     note(exc)
-            # os.walk skips symlinked folders but enters Windows junctions;
-            # one pointing back up the tree would loop until paths overflow.
-            dirs[:] = [d for d in dirs if not Path(directory, d).is_junction()]
+                    continue
+                self._targets.setdefault(target, set()).add(link)
+            pending.extend(reversed(subdirs))
 
     def protects(self, path: Path, *, removed: Collection[Path] = ()) -> bool:
         """Whether a link that still exists depends on ``path``.
@@ -327,7 +361,6 @@ class SymlinkReferences:
         A link to a directory that holds ``path`` counts too, as long as that
         directory is below the models root.
         """
-        gone = {self._key(p) for p in removed}
         key = self._key(path)
         candidates = [key]
         candidates.extend(
@@ -335,11 +368,17 @@ class SymlinkReferences:
             for parent in key.parents
             if parent != self.root and parent.is_relative_to(self.root)
         )
-        return any(
-            self._key(link) not in gone and _is_link(link)
+        links = [
+            link
             for candidate in candidates
             for link in self._targets.get(candidate, ())
-        )
+        ]
+        if not links:
+            return False
+        # Only spelled out when a link is involved: prune passes a set of
+        # removed paths that grows with every file it deletes.
+        gone = {self._key(p) for p in removed}
+        return any(self._key(link) not in gone and _is_link(link) for link in links)
 
     def _key(self, path: Path) -> Path:
         # Cached: prune asks about a growing set of removed paths per call.
