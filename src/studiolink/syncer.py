@@ -246,10 +246,9 @@ class Syncer:
             superseded = existing is not None and not (
                 self._targets(existing) <= self._targets(record)
             )
-            if superseded:
-                # A deletion follows: decide it from a fresh inventory, with
-                # retries of its own.
-                self._forget_inventory()
+            # Only unchanged, already-synced bundles share an inventory. This
+            # path can reclaim files, so it lists afresh with its own retries.
+            self._forget_inventory()
             result = self._confirm_bundle(model, record, "synced", message)
             if result.status == "error":
                 if superseded:

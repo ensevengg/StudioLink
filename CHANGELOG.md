@@ -12,9 +12,10 @@ All notable changes to StudioLink are documented here. Versions follow
   instead of one per bundle. A sync where nothing changed launches `lms` once,
   however many bundles there are. Bundles LM Studio does not index as
   vision-capable no longer cost 4.5 s and 10 `lms` launches each on every
-  sync: unchanged ones share one wait of up to 4.5 s. Each newly imported,
-  repaired or converted bundle still gets its own check, taken after its
-  files are in place.
+  sync: unchanged ones share one wait of up to 4.5 s. Every other bundle
+  (imported, re-pulled, repaired, converted or not yet confirmed) still gets
+  its own check, taken after its files are in place, before any previous
+  files are removed.
 
 ## [0.3.0] - 2026-11-18
 
