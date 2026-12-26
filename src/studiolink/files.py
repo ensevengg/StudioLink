@@ -115,12 +115,39 @@ def artifact_destination(
     return destination_path(root, record.user_repo, artifact.import_alias_path.name)
 
 
+def _is_retimed_hard_link(
+    record: SyncRecord, artifact: SyncedArtifact, path: Path
+) -> bool:
+    """Whether only the modification time of a hard-linked import changed.
+
+    Ollama updates a blob's modification time when another model reuses it, and
+    a hard-linked import is that same file. Accept the new time only while the
+    recorded file is still linked to the staging alias or the blob; the alias
+    outlives a blob Ollama deleted.
+    """
+    from studiolink.models import LinkMode
+
+    if (
+        record.link_mode is not LinkMode.HARD_LINK
+        or artifact.imported_identity is None
+        or path.is_symlink()
+        or identity(path)[1:3] != artifact.imported_identity[1:3]
+    ):
+        return False
+    return any(
+        same_file(path, source)
+        for source in (artifact.import_alias_path, artifact.blob_path)
+    )
+
+
 def owns_destination(record: SyncRecord, artifact: SyncedArtifact, path: Path) -> bool:
     from studiolink.models import LinkMode
 
     try:
         if artifact.imported_identity is not None:
-            return matches_identity(path, artifact.imported_identity)
+            return matches_identity(
+                path, artifact.imported_identity
+            ) or _is_retimed_hard_link(record, artifact, path)
         # Legacy records have no file identity. Require evidence before removal.
         if path.is_symlink():
             return link_target(path) == artifact.import_alias_path.absolute()

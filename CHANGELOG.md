@@ -11,6 +11,11 @@ All notable changes to StudioLink are documented here. Versions follow
   that store can't be read, for example because its drive is unplugged. It
   treated their models as deleted from Ollama; with `--copy` the import could
   be the only copy left.
+- Hard-linked imports are no longer mistaken for someone else's file after
+  another Ollama model reuses the same weights (for example a custom model made
+  with `ollama create`). Ollama updates the file's modification time then, which
+  made `sdl sync` fail with "Refusing to remove a changed or unverified import"
+  after a re-pull and made `sdl prune` leave the old model behind.
 
 ## [0.3.0] - 2026-11-18
 

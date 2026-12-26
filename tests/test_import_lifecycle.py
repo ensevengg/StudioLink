@@ -175,6 +175,73 @@ def test_prune_does_not_delete_replaced_destination(library):
     assert service.state.get_all_records()
 
 
+def _reuse_blob(blob):
+    """Ollama updates a blob's modification time when another model reuses it."""
+    before = blob.stat().st_mtime_ns
+    os.utime(blob, ns=(before, before + 5_000_000_000))
+
+
+def test_repull_replaces_hard_link_whose_blob_ollama_reused(library):
+    config, service, _, _, blob = library
+    service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
+    old = destination(config, service.scan()[0])
+    _reuse_blob(blob)
+    write_blob(config, DIGEST_B)
+    write_manifest(config, digest=DIGEST_B)
+
+    result = service.sync(sync_all=True)
+
+    assert result[0].status == "synced", result[0].message
+    assert destination(config, service.scan()[0]).is_file()
+    assert not old.exists()
+
+
+@pytest.mark.parametrize("blob_deleted", [False, True])
+def test_prune_removes_hard_link_whose_blob_ollama_reused(library, blob_deleted):
+    config, service, _, manifest, blob = library
+    service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
+    target = destination(config, service.scan()[0])
+    _reuse_blob(blob)
+    manifest.unlink()
+    if blob_deleted:
+        blob.unlink()
+
+    service.prune()
+
+    assert not target.exists()
+    assert list(config.import_staging_dir.iterdir()) == []
+    assert not service.state.get_all_records()
+
+
+def test_prune_keeps_hard_link_with_new_timestamp_and_no_other_link(library):
+    # Without the staging alias or the blob, nothing shows it is still ours.
+    config, service, _, manifest, blob = library
+    service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
+    model = service.scan()[0]
+    target = destination(config, model)
+    _reuse_blob(blob)
+    (config.import_staging_dir / model.import_filename).unlink()
+    manifest.unlink()
+    blob.unlink()
+
+    service.prune()
+
+    assert target.is_file()
+    assert service.state.get_all_records()
+
+
+def test_prune_keeps_hard_link_rewritten_in_place(library):
+    config, service, _, manifest, _ = library
+    service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
+    target = destination(config, service.scan()[0])
+    target.write_bytes(b"GGUF edited by the user")
+    manifest.unlink()
+
+    service.prune()
+
+    assert target.read_bytes() == b"GGUF edited by the user"
+
+
 def test_prune_dry_run_counts_shared_inode_once(library):
     config, service, _, manifest, blob = library
     service.sync(sync_all=True)
