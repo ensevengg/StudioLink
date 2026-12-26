@@ -111,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     prune_parser = subparsers.add_parser(
         "prune",
         parents=[common],
-        help="Remove staging aliases and state for models Ollama no longer has.",
+        help="Delete imports, aliases and records of models Ollama no longer has or has replaced.",
     )
     prune_parser.add_argument(
         "--dry-run",
