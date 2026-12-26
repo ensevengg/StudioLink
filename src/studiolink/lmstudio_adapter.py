@@ -255,6 +255,7 @@ class LMStudioAdapter:
         except LMStudioTimeoutError as exc:
             self._timed_out[name] = exc
             raise
+
     def _lms_home_facts(self) -> tuple[str | None, ...]:
         """What ``lms`` reads to find its models folder, cheap to compare.
 
