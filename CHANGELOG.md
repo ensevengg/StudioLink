@@ -16,6 +16,11 @@ All notable changes to StudioLink are documented here. Versions follow
   with `ollama create`). Ollama updates the file's modification time then, which
   made `sdl sync` fail with "Refusing to remove a changed or unverified import"
   after a re-pull and made `sdl prune` leave the old model behind.
+- Faster startup. Every command starts about 10 ms sooner. `sdl help` and
+  `sdl upgrade` no longer read the configuration. With
+  `STUDIOLINK_OLLAMA_MODELS_DIR` or `OLLAMA_MODELS` set, StudioLink no longer
+  asks systemd where Ollama keeps its models, so a slow or hung `systemctl`
+  (up to 5 s) no longer delays every command.
 
 ## [0.3.0] - 2026-11-18
 
