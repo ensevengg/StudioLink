@@ -224,7 +224,10 @@ def healthy_destination(
         if path.stat().st_size != blob.stat().st_size:
             return False
         if artifact is not None and artifact.imported_identity is not None:
-            return matches_identity(path, artifact.imported_identity)
+            if matches_identity(path, artifact.imported_identity):
+                return True
+            # exFAT, FAT and some network mounts renumber inodes on remount, so a
+            # changed identity alone does not mean changed contents.
         return not compare_contents or equal_contents(path, blob)
     except OSError:
         return False

@@ -414,13 +414,13 @@ class Syncer:
                         and prior is not None
                         and owns_destination(existing, prior, target)
                     )
-                    # Lost state can be rebuilt from a verified import even
-                    # when the requested mode differs from its current mode.
-                    recoverable = existing is None and any(
+                    # Lost state, or a bundle whose files were only partly
+                    # converted, can be rebuilt from an import with the right
+                    # contents even when its mode differs from the requested one.
+                    if not managed and not any(
                         healthy_destination(target, blob, candidate)
                         for candidate in LinkMode
-                    )
-                    if not (managed or recoverable):
+                    ):
                         raise RuntimeError(
                             f"Import destination already exists and is not verified: {target}"
                         )

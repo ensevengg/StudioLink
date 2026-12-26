@@ -78,11 +78,21 @@ def leftover_transactions(models: Path) -> list[Path]:
             if work.is_dir()
             and not work.is_symlink()
             and work.name.startswith("import-")
-            and not (work / MARKER).exists()
-            and any(entry.name != "lock.json.lock" for entry in work.iterdir())
+            and not _recoverable(work)
         )
     except (OSError, RuntimeError):
-        return []
+        return [models / TRANSACTIONS]
+
+
+def _recoverable(work: Path) -> bool:
+    """Whether recovery can clean ``work`` up, or it holds nothing to report."""
+    try:
+        if not any(entry.name != "lock.json.lock" for entry in work.iterdir()):
+            return True
+        payload = json.loads((work / MARKER).read_text(encoding="utf-8"))
+        return isinstance(payload, dict) and os.access(work, os.W_OK | os.X_OK)
+    except (OSError, ValueError):
+        return False
 
 
 def recover_imports(models: Path, *, dry_run: bool = False) -> tuple[PruneResult, ...]:
@@ -100,7 +110,10 @@ def recover_imports(models: Path, *, dry_run: bool = False) -> tuple[PruneResult
         marker = work / MARKER
         try:
             payload = json.loads(marker.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            logger.warning("Skipping interrupted import %s: %s", work, exc)
             continue
         filename = payload.get("filename") if isinstance(payload, dict) else None
         if (
@@ -131,6 +144,10 @@ def recover_imports(models: Path, *, dry_run: bool = False) -> tuple[PruneResult
                     )
         except RuntimeError:
             # Another process may still be importing into this directory.
+            continue
+        except OSError as exc:
+            # One bad directory must not stop every other import.
+            logger.warning("Could not clean up interrupted import %s: %s", work, exc)
             continue
         if not dry_run:
             _remove_empty(work)
