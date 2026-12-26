@@ -1034,7 +1034,8 @@ class TestBundleLifecycle:
         )
         projector = record.artifacts[1].imported_model_path
         assert projector is not None
-        projector.write_bytes(b"GGUFtampered")
+        # Another size: a rewrite within one clock tick can keep the old mtime.
+        projector.write_bytes(b"GGUF tampered")
 
         result = syncer.sync(
             scan_models(config), **sync_kwargs(link_mode=LinkMode.COPY)
@@ -1042,4 +1043,4 @@ class TestBundleLifecycle:
 
         assert result.status == "error"
         assert "not verified" in result.message
-        assert projector.read_bytes() == b"GGUFtampered"
+        assert projector.read_bytes() == b"GGUF tampered"

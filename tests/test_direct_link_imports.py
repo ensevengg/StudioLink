@@ -443,7 +443,10 @@ StudioLinkService(config=config, lmstudio=LMStudioAdapter(config)).sync(
 
 
 @pytest.mark.parametrize("mode", LINK_MODES)
-def test_sync_killed_during_direct_link_is_recovered(setup, mode):
+def test_sync_killed_during_direct_link_is_recovered(setup, mode, tmp_path):
+    if mode is LinkMode.SYMBOLIC_LINK:
+        # A refusal in the child process would not count as a reason to skip.
+        (tmp_path / "probe").symlink_to("target")
     config, service, imports = setup(5)
     fields = [
         "ollama_exe",
