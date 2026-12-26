@@ -570,8 +570,28 @@ def _outcome(config, results) -> str:
             for key in ("import_command", "imported_identity"):
                 artifact.pop(key, None)
     shown = [(r.model.canonical_name, r.status, r.message) for r in results]
-    base = str(config.ollama_models_dir.parent.parent)
-    return json.dumps([files, records, shown], default=str).replace(base, "BASE")
+    return _hide_base(
+        json.dumps([files, records, shown], default=str),
+        str(config.ollama_models_dir.parent.parent),
+    )
+
+
+def _hide_base(text: str, base: str) -> str:
+    """Replace the world's directory in JSON text, however a message spelled it."""
+    # OSError messages quote paths with repr, which doubles Windows backslashes,
+    # and JSON escapes every backslash again.
+    for spelling in (base.replace("\\", "\\\\"), base):
+        text = text.replace(json.dumps(spelling)[1:-1], "BASE")
+    return text
+
+
+def test_hide_base_handles_windows_spellings():
+    base = "C:\\Temp\\w"
+    messages = [f"cannot remove {base}\\x", f"[WinError 5] {base!r}"]
+    assert json.loads(_hide_base(json.dumps(messages), base)) == [
+        "cannot remove BASE\\x",
+        "[WinError 5] 'BASE'",
+    ]
 
 
 DIFFERENTIAL_RUNS = int(os.environ.get("STUDIOLINK_TEST_DIFFERENTIAL_RUNS", "20"))
