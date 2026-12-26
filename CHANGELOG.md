@@ -30,6 +30,10 @@ All notable changes to StudioLink are documented here. Versions follow
   `STUDIOLINK_OLLAMA_MODELS_DIR` or `OLLAMA_MODELS` set, StudioLink no longer
   asks systemd where Ollama keeps its models, so a slow or hung `systemctl`
   (up to 5 s) no longer delays every command.
+- On Linux with Python 3.12 or 3.13, rebuilding an existing import as a copy
+  (for example `sdl sync --all --copy` after a hard-link sync) clones the file
+  on btrfs and XFS instead of writing every byte again, saving the time and
+  disk space of a second copy. Other filesystems and platforms copy as before.
 
 ## [0.3.0] - 2026-11-18
 
