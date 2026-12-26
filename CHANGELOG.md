@@ -7,6 +7,15 @@ All notable changes to StudioLink are documented here. Versions follow
 
 ### Fixed
 
+- `sdl prune` no longer deletes imports made from another Ollama store when
+  that store can't be read, for example because its drive is unplugged. It
+  treated their models as deleted from Ollama; with `--copy` the import could
+  be the only copy left.
+- Hard-linked imports are no longer mistaken for someone else's file after
+  another Ollama model reuses the same weights (for example a custom model made
+  with `ollama create`). Ollama updates the file's modification time then, which
+  made `sdl sync` fail with "Refusing to remove a changed or unverified import"
+  after a re-pull and made `sdl prune` leave the old model behind.
 - Faster startup. Every command starts about 10 ms sooner. `sdl help` and
   `sdl upgrade` no longer read the configuration. With
   `STUDIOLINK_OLLAMA_MODELS_DIR` or `OLLAMA_MODELS` set, StudioLink no longer
