@@ -45,6 +45,12 @@ All notable changes to StudioLink are documented here. Versions follow
   blob name, and LM Studio only lists files ending in `.gguf`, so sync reported
   "synced" for a model nobody could load. Imports made that way are shown as
   pending by `sdl status` and replaced by the next sync.
+- On Windows, `sdl sync` and `sdl prune` check that no other program has an old
+  import open before changing anything, and say which file to close. Sync used
+  to place the new import and then fail, leaving a file StudioLink did not
+  track; prune could delete half of a vision model.
+- Error messages show Windows paths without doubled backslashes, and explain
+  that symbolic links need Developer Mode.
 - `sdl prune` no longer deletes imports made from another Ollama store when
   that store can't be read, for example because its drive is unplugged. It
   treated their models as deleted from Ollama; with `--copy` the import could

@@ -13,12 +13,15 @@ from pathlib import Path
 
 from studiolink.config import StudioLinkConfig
 from studiolink.files import (
+    IN_USE,
     artifact_destination,
     clone_or_copy,
     destination_path,
+    explain,
     healthy_destination,
     identity,
     matches_identity,
+    open_elsewhere,
     owns_destination,
     remove_import,
     same_file,
@@ -140,7 +143,7 @@ class Syncer:
                     defer=defer,
                 )
             except (OSError, RuntimeError, ValueError) as exc:
-                result = SyncResult(model=model, status="error", message=str(exc))
+                result = SyncResult(model=model, status="error", message=explain(exc))
             results.append(result)
             if (
                 result.record
@@ -267,6 +270,27 @@ class Syncer:
                 message=f"Would sync using {link_mode}: {targets}",
             )
 
+        if existing is not None:
+            # Its files are deleted once the new import works. Find out now if
+            # that is impossible, while nothing has changed yet.
+            staging = self.config.import_staging_dir
+            keep = self._used_by_others(model.canonical_name, records)
+            for artifact in sources:
+                name = _import_name(model, artifact, import_mode)
+                keep.add(destination_path(root, model.import_user_repo, name))
+                keep.add(staging / name)
+            aliases = {artifact.import_alias_path for artifact in existing.artifacts}
+            obsolete = self._targets(existing) | {
+                alias for alias in aliases if alias.parent == staging
+            }
+            for path in sorted(obsolete - keep):
+                if open_elsewhere(path):
+                    return SyncResult(
+                        model=model,
+                        status="error",
+                        message=f"The previous import was kept: {IN_USE.format(path)}",
+                    )
+
         completed: list[SyncedArtifact] = []
         message = "imported successfully"
         for source in sources:
@@ -282,7 +306,7 @@ class Syncer:
                 ValueError,
             ) as exc:
                 return self._partial_result(
-                    model, existing, completed, link_mode, str(exc)
+                    model, existing, completed, link_mode, explain(exc)
                 )
             completed.append(artifact)
             message = _format_import_message(import_result)
@@ -322,7 +346,7 @@ class Syncer:
             except (OSError, RuntimeError, ValueError) as exc:
                 # Keep the old record so its cleanup is retried; the new import
                 # is verified and will be adopted without another copy.
-                return SyncResult(model=model, status="error", message=str(exc))
+                return SyncResult(model=model, status="error", message=explain(exc))
         return result
 
     def _sync_artifact(
@@ -531,14 +555,22 @@ class Syncer:
         root = self.config.lmstudio_models_dir
         keep = self._targets(record)
         keep.update(artifact.import_alias_path for artifact in record.artifacts)
-        for name, other in records.items():
-            if name != record.canonical_name:
-                keep.update(self._targets(other))
-                keep.update(artifact.import_alias_path for artifact in other.artifacts)
+        keep.update(self._used_by_others(record.canonical_name, records))
         try:
             remove_import(existing, root, self.config.import_staging_dir, keep=keep)
         finally:
             self._forget_inventory()
+
+    def _used_by_others(
+        self, canonical_name: str, records: dict[str, SyncRecord]
+    ) -> set[Path]:
+        """Imports and aliases that models other than this one still use."""
+        used: set[Path] = set()
+        for name, other in records.items():
+            if name != canonical_name:
+                used.update(self._targets(other))
+                used.update(artifact.import_alias_path for artifact in other.artifacts)
+        return used
 
     def _confirm_bundle(
         self, model: OllamaModel, record: SyncRecord, status: str, message: str
@@ -720,7 +752,7 @@ def _ensure_import_alias(
                 raise
             if link_mode is LinkMode.HARD_LINK:
                 raise RuntimeError(
-                    f"Failed to create import alias: {exc}. Hard links are not "
+                    f"Failed to create import alias: {explain(exc)}. Hard links are not "
                     "possible here (another filesystem or btrfs subvolume, or a "
                     "blob owned by another user under fs.protected_hardlinks); "
                     "use --symbolic-link or --copy, or omit the flag to choose "
@@ -733,7 +765,7 @@ def _ensure_import_alias(
             os.replace(temporary, alias_path)
         return alias_path, True
     except OSError as exc:
-        raise RuntimeError(f"Failed to create import alias: {exc}") from exc
+        raise RuntimeError(f"Failed to create import alias: {explain(exc)}") from exc
     finally:
         if temporary != alias_path:
             temporary.unlink(missing_ok=True)

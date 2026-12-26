@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING
 
 from studiolink.config import StudioLinkConfig
 from studiolink.files import (
+    IN_USE,
     artifact_destination,
     choose_link_mode,
+    explain,
+    open_elsewhere,
     owns_destination,
     remove_empty_parents,
     symlink_references,
@@ -300,7 +303,7 @@ class StudioLinkService:
                     remove_empty_parents(path, root)
                 except OSError as exc:
                     error = exc
-                    logger.warning("Could not remove %s: %s", path, exc)
+                    logger.warning("Could not remove %s: %s", path, explain(exc))
             if dry_run or removed:
                 removed_links[key] = removed_links.get(key, 0) + 1
                 seen.add(path)
@@ -309,7 +312,7 @@ class StudioLinkService:
                     path=path,
                     size=stat.st_size,
                     would_free=not is_link and remaining == 1,
-                    reason=reason if error is None else str(error),
+                    reason=reason if error is None else explain(error),
                     removed=removed,
                 )
             )
@@ -324,9 +327,30 @@ class StudioLinkService:
                     artifact.import_alias_path for artifact in record.artifacts
                 )
                 continue
+            targets = [artifact_destination(record, a, root) for a in record.artifacts]
+            busy = [
+                path
+                for artifact, target in zip(record.artifacts, targets)
+                if not dry_run
+                and target not in protected_targets
+                and owns_destination(record, artifact, target)
+                for path in (target, artifact.import_alias_path)
+                if path not in protected_aliases
+                and (path == target or path.parent == staging_dir)
+                and open_elsewhere(path)
+            ]
+            if busy:
+                # Keep the whole import: half a vision model is no use, and the
+                # record lets a later prune finish.
+                for path in busy:
+                    message = IN_USE.format(path)
+                    logger.warning("Could not remove %s: %s", name, message)
+                    size = path.lstat().st_size
+                    imports.append(PruneResult(path, size, False, message, False))
+                protected_aliases.update(a.import_alias_path for a in record.artifacts)
+                continue
             reclaimed = True
-            for artifact in record.artifacts:
-                target = artifact_destination(record, artifact, root)
+            for artifact, target in zip(record.artifacts, targets):
                 alias = artifact.import_alias_path
                 if target not in protected_targets and (
                     target.exists() or target.is_symlink()
