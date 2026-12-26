@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ from studiolink.files import (
     destination_path,
     healthy_destination,
     identity,
+    matches_identity,
     owns_destination,
     remove_import,
     same_file,
@@ -49,6 +51,7 @@ logger = logging.getLogger("studiolink")
 
 INVENTORY_ATTEMPTS = 10
 INVENTORY_RETRY_DELAY = 0.5
+PENDING = "pending"  # Internal: a new bundle waiting for its check.
 
 
 class Syncer:
@@ -108,6 +111,8 @@ class Syncer:
             self.state.set_aside_corrupt()
         logger.debug("Loaded %d existing sync record(s)", len(records))
         results: list[SyncResult] = []
+        pending: list[int] = []
+        counts = Counter(model.canonical_name for model in models)
         for model in models:
             mode = link_mode
             existing = records.get(model.canonical_name)
@@ -120,9 +125,19 @@ class Syncer:
                 # Without an explicit flag, a working import keeps its mode
                 # instead of being converted to whatever the probe picked.
                 mode = existing.link_mode
+            # Copies are excluded: one can take minutes, and a bundle must not
+            # look unconfirmed for that long. A deferred bundle has no record,
+            # so its mode is link_mode.
+            defer = link_mode is not LinkMode.COPY and counts[model.canonical_name] == 1
             try:
                 result = self._sync_one(
-                    model, records, mode, import_mode, dry_run, synced=synced
+                    model,
+                    records,
+                    mode,
+                    import_mode,
+                    dry_run,
+                    synced=synced,
+                    defer=defer,
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 result = SyncResult(model=model, status="error", message=str(exc))
@@ -135,7 +150,43 @@ class Syncer:
                 records[result.record.canonical_name] = result.record
                 self.state.save(records)
                 logger.debug("Saved sync record for %s", model.canonical_name)
+            if result.status == PENDING:
+                pending.append(len(results) - 1)
+        # Every file change of this sync is behind us, and each one discarded
+        # the inventory, so any listing from here on follows every pending
+        # import: they share one inventory and one retry budget.
+        for index in pending:
+            results[index] = self._confirm_pending(results[index], records)
         return results
+
+    def _confirm_pending(
+        self, pending: SyncResult, records: dict[str, SyncRecord]
+    ) -> SyncResult:
+        model, record = pending.model, pending.record
+        assert record is not None
+        try:
+            intact = all(
+                artifact.imported_identity is not None
+                and matches_identity(
+                    artifact_destination(
+                        record, artifact, self.config.lmstudio_models_dir
+                    ),
+                    artifact.imported_identity,
+                )
+                for artifact in record.artifacts
+            )
+        except (OSError, ValueError):
+            intact = False
+        if not intact:
+            # Left unconfirmed, so the next sync checks the files again.
+            message = "an imported file changed before LM Studio confirmed the bundle"
+            return replace(pending, status="error", message=message)
+        result = self._confirm_bundle(model, record, "synced", pending.message)
+        if result.record != records.get(model.canonical_name):
+            assert result.record is not None
+            records[model.canonical_name] = result.record
+            self.state.save(records)
+        return result
 
     def _sync_one(
         self,
@@ -146,6 +197,7 @@ class Syncer:
         dry_run: bool,
         *,
         synced: bool | None = None,
+        defer: bool = False,
     ) -> SyncResult:
         logger.debug(
             "Processing model: %s (readiness=%s)",
@@ -239,6 +291,13 @@ class Syncer:
         if len(completed) == 1:
             result = SyncResult(
                 model=model, status="synced", message=message, record=record
+            )
+        elif defer and existing is None:
+            # No previous record, so nothing is reclaimed and no deletion waits
+            # on the answer. Saved unconfirmed now, like a failed check, and
+            # confirmed once this sync has changed its last file.
+            return SyncResult(
+                model=model, status=PENDING, message=message, record=record
             )
         else:
             # Confirm a bundle before reclaiming the one it replaces, so a
