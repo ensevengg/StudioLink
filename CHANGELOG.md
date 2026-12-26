@@ -15,12 +15,10 @@ All notable changes to StudioLink are documented here. Versions follow
 
 ### Fixed
 
-- A sync that stopped half way, for example on a full disk, no longer makes
-  later syncs in another link mode fail with "already exists and is not
-  verified". This covers a vision model with only one of its two files
-  converted, and a re-pull whose new or old files could not be handled.
-  `sdl prune` also removes such half-converted vision models. A file you put
-  in place of an import yourself is still left alone.
+- Changing the link mode of a vision model that stopped half way, for example
+  on a full disk, no longer makes later syncs fail with "already exists and is
+  not verified", and `sdl prune` can remove the half-converted model. The
+  failed sync's `--json` result now includes the model's record.
 - Copies on exFAT, FAT and some network drives are recognised after the drive
   is reconnected with new inode numbers. StudioLink compares the whole file
   with Ollama's until the next sync records the new numbers.

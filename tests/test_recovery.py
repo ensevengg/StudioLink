@@ -16,8 +16,6 @@ from studiolink.state import StateStore
 from studiolink.syncer import Syncer
 from studiolink.transactions import TRANSACTIONS
 
-DIGEST_NEW_PROJECTOR = "sha256:" + "d" * 64
-
 needs_permissions = pytest.mark.skipif(
     os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
     reason="folder permissions do not bind Windows or root",
@@ -64,9 +62,9 @@ def interrupted_check(service):
 
 
 class TestHalfFinishedBundle:
-    @pytest.mark.parametrize("retry", [LinkMode.HARD_LINK, None])
+    @pytest.mark.parametrize("retry", [*LinkMode, None])
     def test_failed_conversion_can_be_retried(self, bundle, monkeypatch, retry):
-        _, service, _ = bundle
+        config, service, _ = bundle
         service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
         with monkeypatch.context() as patch:
             clone = disk_full_for_projector(syncer_module.clone_or_copy, 1)
@@ -78,8 +76,12 @@ class TestHalfFinishedBundle:
 
         assert again.status != "error", again.message
         assert service.status()[0].display_status == "synced"
+        # Every alias still on disk belongs to a record, so it can be removed.
+        (record,) = StateStore(config.state_file).get_all_records().values()
+        tracked = {artifact.import_alias_path for artifact in record.artifacts}
+        assert set(config.import_staging_dir.glob("*.gguf")) <= tracked
 
-    @pytest.mark.parametrize(("before", "after"), permutations(LinkMode, 2))
+    @pytest.mark.parametrize(("before", "after"), list(permutations(LinkMode, 2)))
     def test_prune_removes_a_half_converted_model(
         self, bundle, monkeypatch, before, after
     ):
@@ -98,26 +100,6 @@ class TestHalfFinishedBundle:
 
         assert published(config) == []
         assert StateStore(config.state_file).get_all_records() == {}
-
-    def test_failed_repull_can_be_retried_in_another_mode(self, bundle, monkeypatch):
-        config, service, adapter = bundle
-        service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
-        manifest = next(
-            p for p in config.ollama_manifests_dir.rglob("*") if p.is_file()
-        )
-        data = json.loads(manifest.read_text())
-        data["layers"][1]["digest"] = DIGEST_NEW_PROJECTOR
-        manifest.write_text(json.dumps(data))
-        write_blob(config, DIGEST_NEW_PROJECTOR)
-        with monkeypatch.context() as patch:
-            broken = disk_full_for_projector(adapter.import_model, 0)
-            patch.setattr(adapter, "import_model", broken)
-            failed = service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)[0]
-        assert failed.status == "error"
-
-        again = service.sync(sync_all=True, link_mode=LinkMode.COPY)[0]
-
-        assert again.status != "error", again.message
 
 
 def test_copy_survives_inode_renumbering(library):
@@ -165,26 +147,24 @@ def test_users_own_copy_at_an_import_path_is_left_alone(library, recorded, reque
     assert target.read_bytes() == data
 
 
-def test_failed_cleanup_can_be_retried_in_another_mode(library, monkeypatch):
-    config, service, _, manifest, _ = library
+def test_users_own_copy_at_a_path_not_recorded_is_left_alone(library):
+    config, service, _, manifest, blob = library
     service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
-    (old,) = published(config)
-    write_blob(config, DIGEST_B)
+    (target,) = published(config)
+    mine = target.with_name(f"{blob.name}.gguf")  # where --direct would import it
+    mine.write_bytes(blob.read_bytes())
+
+    result = service.sync(
+        sync_all=True,
+        link_mode=LinkMode.SYMBOLIC_LINK,
+        import_mode=ImportMode.DIRECT,
+    )[0]
+
+    assert "not verified" in result.message
     manifest.unlink()
-    write_manifest(config, digest=DIGEST_B)
-    with monkeypatch.context() as patch:
-
-        def busy(*args, **kwargs):
-            raise PermissionError(errno.EACCES, "busy")
-
-        patch.setattr(syncer_module, "remove_import", busy)
-        failed = service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)[0]
-    assert failed.status == "error"
-
-    again = service.sync(sync_all=True, link_mode=LinkMode.COPY)[0]
-
-    assert again.status == "synced", again.message
-    assert not old.exists() and len(published(config)) == 1
+    blob.unlink()
+    service.prune()
+    assert mine.is_file() and not mine.is_symlink()
 
 
 def test_direct_file_of_another_tag_is_not_rewritten(library):

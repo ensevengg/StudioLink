@@ -373,23 +373,11 @@ class Syncer:
                         and prior is not None
                         and owns_destination(existing, prior, target)
                     )
-                    # Lost state, or a new import whose sync failed before it
-                    # was recorded, can be rebuilt from a file with the right
-                    # contents even when its mode differs from the requested
-                    # one. A file that replaced a recorded import is the
-                    # user's own, whatever it holds.
-                    unrecorded = existing is None or (
-                        prior is None
-                        and target
-                        not in self._used_by_others(model.canonical_name, records)
-                    )
-                    recoverable = (
-                        not managed
-                        and unrecorded
-                        and any(
-                            healthy_destination(target, blob, candidate)
-                            for candidate in LinkMode
-                        )
+                    # Lost state can be rebuilt from a verified import even
+                    # when the requested mode differs from its current mode.
+                    recoverable = existing is None and any(
+                        healthy_destination(target, blob, candidate)
+                        for candidate in LinkMode
                     )
                     if not (managed or recoverable):
                         raise RuntimeError(
@@ -515,13 +503,15 @@ class Syncer:
             artifact_destination(partial, artifact, root): artifact
             for artifact in partial.artifacts
         }
-        return replace(
-            existing,
-            artifacts=tuple(
-                replaced.get(artifact_destination(existing, artifact, root), artifact)
-                for artifact in existing.artifacts
-            ),
-        )
+        artifacts = []
+        for old in existing.artifacts:
+            new = replaced.get(artifact_destination(existing, old, root), old)
+            if not new.import_alias_path.exists():
+                # Copy mode has already removed its alias; the old one is still
+                # there and needs a record to be cleaned up later.
+                new = replace(new, import_alias_path=old.import_alias_path)
+            artifacts.append(new)
+        return replace(existing, artifacts=tuple(artifacts))
 
     def _targets(self, record: SyncRecord) -> set[Path]:
         root = self.config.lmstudio_models_dir
