@@ -6,7 +6,12 @@ import subprocess
 from pathlib import Path
 
 from studiolink.config import StudioLinkConfig, lmstudio_models_directory
-from studiolink.files import destination_path, healthy_destination, link_target
+from studiolink.files import (
+    SYMLINK_REFUSED,
+    destination_path,
+    healthy_destination,
+    link_target,
+)
 from studiolink.models import ImportResult, LinkMode, LMStudioModel
 from studiolink.transactions import TRANSACTIONS, import_transaction, publish_import
 
@@ -205,8 +210,15 @@ class LMStudioAdapter:
                 else:
                     result = self._run_unless_timed_out("import", command)
             except subprocess.CalledProcessError as exc:
+                details = exc.stderr or exc.stdout
+                if (
+                    os.name == "nt"
+                    and link_mode is LinkMode.SYMBOLIC_LINK
+                    and "EPERM" in (details or "")
+                ):
+                    details = SYMLINK_REFUSED
                 raise LMStudioError(
-                    f"LM Studio import failed for {source_path}: {exc.stderr or exc.stdout}",
+                    f"LM Studio import failed for {source_path}: {details}",
                     exc.cmd,
                     exc.returncode,
                     exc.stderr,

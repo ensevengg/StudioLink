@@ -17,6 +17,10 @@ logger = logging.getLogger("studiolink")
 
 _SHARING_VIOLATION = 32
 _PRIVILEGE_NOT_HELD = 1314
+SYMLINK_REFUSED = (
+    "Windows did not allow creating a symbolic link; turn on Developer Mode in "
+    "Windows Settings, or use --hard-link or --copy"
+)
 IN_USE = "{} is open in another program; close that program and try again"
 
 
@@ -331,10 +335,7 @@ def explain(exc: BaseException) -> str:
         return str(exc)
     winerror = getattr(exc, "winerror", None)
     if winerror == _PRIVILEGE_NOT_HELD:
-        return (
-            "Windows did not allow creating a symbolic link; turn on Developer "
-            "Mode in Windows Settings, or use --hard-link or --copy"
-        )
+        return SYMLINK_REFUSED
     if exc.filename is None:
         return str(exc)
     if winerror == _SHARING_VIOLATION:

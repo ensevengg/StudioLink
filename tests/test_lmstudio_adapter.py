@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -148,3 +149,27 @@ def test_import_wraps_os_execution_error(make_config, monkeypatch):
             user_repo="ollama/model",
             link_mode=LinkMode.COPY,
         )
+
+
+@pytest.mark.parametrize("mode", [LinkMode.HARD_LINK, LinkMode.SYMBOLIC_LINK])
+def test_refused_symlink_from_lms_mentions_developer_mode(
+    make_config, monkeypatch, mode
+):
+    def refused(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, stderr="Error: EPERM")
+
+    monkeypatch.setattr(subprocess, "run", refused)
+    config = make_config()
+    monkeypatch.setattr(
+        adapter_module,
+        "lmstudio_models_directory",
+        lambda home: config.lmstudio_models_dir,
+    )
+    with pytest.raises(LMStudioError) as caught:
+        LMStudioAdapter(config).import_model(
+            "model.gguf", user_repo="ollama/test", link_mode=mode
+        )
+    # Elsewhere EPERM has other causes, so lms's own words are kept.
+    explained = os.name == "nt" and mode is LinkMode.SYMBOLIC_LINK
+    assert ("Developer Mode" in str(caught.value)) == explained
+    assert ("EPERM" in str(caught.value)) != explained
