@@ -66,6 +66,20 @@ def test_refused_clone_falls_back_to_identical_copy(tmp_path, monkeypatch, code)
 
 
 @linux_only
+def test_python_without_ficlone_copies_instead(tmp_path, monkeypatch):
+    import fcntl
+
+    monkeypatch.delattr(fcntl, "FICLONE")
+    source = _source(tmp_path)
+    target = tmp_path / "copy"
+
+    clone_or_copy(source, target)
+
+    assert target.read_bytes() == source.read_bytes()
+    assert not target.is_symlink() and not target.samefile(source)
+
+
+@linux_only
 def test_refused_clone_and_failed_copy_leave_no_file(tmp_path, monkeypatch):
     import fcntl
 

@@ -79,9 +79,10 @@ def clone_or_copy(source: Path, target: Path) -> None:
         try:
             with source.open("rb") as src, target.open("wb") as dst:
                 fcntl.ioctl(dst.fileno(), fcntl.FICLONE, src.fileno())
-        except OSError:
-            # No reflinks here (EXDEV, EOPNOTSUPP, ...); never leave the empty
-            # file behind, and let the ordinary copy report real errors.
+        except (AttributeError, OSError):
+            # No reflinks here (EXDEV, EOPNOTSUPP, ...), or a Python built
+            # without FICLONE; never leave the empty file behind, and let the
+            # ordinary copy report real errors.
             target.unlink(missing_ok=True)
         else:
             return
