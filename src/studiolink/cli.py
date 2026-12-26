@@ -278,8 +278,9 @@ def run_prune(args: argparse.Namespace, service: StudioLinkService) -> int:
     verb = "Would remove" if report.dry_run else "Removed"
     if report.records_kept:
         print(
-            f"Kept {len(report.records_kept)} import(s) whose weights still exist "
-            f"outside {service.config.ollama_blobs_dir}: "
+            f"Kept {len(report.records_kept)} import(s) from an Ollama store other "
+            f"than {service.config.ollama_blobs_dir} that still has their weights or "
+            "can't be read: "
             + ", ".join(report.records_kept)
             + ". If Ollama moved, set STUDIOLINK_OLLAMA_MODELS_DIR to its store."
         )

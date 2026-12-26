@@ -3,6 +3,15 @@
 All notable changes to StudioLink are documented here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `sdl prune` no longer deletes imports made from another Ollama store when
+  that store can't be read, for example because its drive is unplugged. It
+  treated their models as deleted from Ollama; with `--copy` the import could
+  be the only copy left.
+
 ## [0.3.0] - 2026-11-18
 
 ### ⚠️ Behavior changes — read before upgrading
