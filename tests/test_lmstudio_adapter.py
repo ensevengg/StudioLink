@@ -173,3 +173,35 @@ def test_refused_symlink_from_lms_mentions_developer_mode(
     explained = os.name == "nt" and mode is LinkMode.SYMBOLIC_LINK
     assert ("Developer Mode" in str(caught.value)) == explained
     assert ("EPERM" in str(caught.value)) != explained
+
+
+def test_import_is_published_under_the_requested_name(make_config, monkeypatch):
+    config = make_config()
+    monkeypatch.setattr(
+        adapter_module,
+        "lmstudio_models_directory",
+        lambda home: config.lmstudio_models_dir,
+    )
+
+    def run(command, **kwargs):
+        # Like lms, keep the source's own name.
+        folder = config.lmstudio_models_dir / command[command.index("--user-repo") + 1]
+        os.link(command[2], folder / Path(command[2]).name)
+        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    adapter = LMStudioAdapter(config)
+    # The first import runs lms, the second is linked directly.
+    for name in ("first", "second"):
+        blob = config.lmstudio_models_dir.parent / name
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"GGUF" + name.encode())
+        adapter.import_model(
+            str(blob),
+            user_repo="ollama/test",
+            link_mode=LinkMode.HARD_LINK,
+            filename=f"{name}.gguf",
+        )
+        folder = config.lmstudio_models_dir / "ollama" / "test"
+        assert (folder / f"{name}.gguf").samefile(blob)
+        assert not (folder / name).exists()

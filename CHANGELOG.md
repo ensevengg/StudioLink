@@ -44,7 +44,9 @@ All notable changes to StudioLink are documented here. Versions follow
 - `sdl sync --direct` imports now show up in LM Studio. They kept the Ollama
   blob name, and LM Studio only lists files ending in `.gguf`, so sync reported
   "synced" for a model nobody could load. Imports made that way are shown as
-  pending by `sdl status` and replaced by the next sync.
+  pending by `sdl status`, and the next sync makes them again: with `--direct`
+  under the new name, without it as a normal import. If Ollama no longer has
+  the weights, pull the model again first.
 - On Windows, `sdl sync` and `sdl prune` check that no other program has an old
   import open before changing anything, and say which file to close. Sync used
   to place the new import and then fail, leaving a file StudioLink did not
