@@ -56,7 +56,12 @@ def _watch_for_refused_symlinks() -> None:
         try:
             create(*args, **kwargs)
         except OSError as exc:
-            if getattr(exc, "winerror", None) == 1314:
+            caller = sys._getframe(1)
+            while caller and caller.f_globals["__name__"].startswith("pathlib"):
+                caller = caller.f_back
+            # pytest tries one for every tmp_path and does not mind a refusal.
+            by_pytest = caller and caller.f_globals["__name__"].startswith("_pytest")
+            if getattr(exc, "winerror", None) == 1314 and not by_pytest:
                 _refused_symlinks.append(exc)
             raise
 
