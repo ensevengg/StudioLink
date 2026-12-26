@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,6 +41,47 @@ STUDIO_ENV_VARS = (
     "STUDIOLINK_STATE_DIR",
     "OLLAMA_MODELS",
 )
+
+
+# Windows without Developer Mode refuses symlinks. A test that then fails says
+# nothing about StudioLink, so it is skipped; tests that pass anyway still count.
+# CI can create symlinks, so nothing is skipped there.
+_refused_symlinks: list[OSError] = []
+
+
+def _watch_for_refused_symlinks() -> None:
+    create = os.symlink
+
+    def symlink(*args, **kwargs):
+        try:
+            create(*args, **kwargs)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                _refused_symlinks.append(exc)
+            raise
+
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            symlink("target", os.path.join(folder, "link"))
+        except OSError:
+            os.symlink = symlink
+
+
+_watch_for_refused_symlinks()
+
+
+def pytest_runtest_logstart() -> None:
+    _refused_symlinks.clear()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item):
+    report = yield
+    if report.failed and _refused_symlinks:
+        report.outcome = "skipped"
+        reason = f"Skipped: symlinks unavailable: {_refused_symlinks[0].strerror}"
+        report.longrepr = (str(item.path), item.location[1] or 0, reason)
+    return report
 
 
 @pytest.fixture(autouse=True)
