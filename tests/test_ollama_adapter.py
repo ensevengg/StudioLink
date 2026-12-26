@@ -298,6 +298,7 @@ class TestManifestLayout:
 
 
 class TestImportValidation:
+    @pytest.mark.caught_bug
     def test_null_layers_does_not_abort_other_models(self, make_config):
         config = make_config()
         write_manifest(config, repository="broken", content={"layers": None})
@@ -308,12 +309,14 @@ class TestImportValidation:
         assert models[0].readiness is ModelReadiness.INVALID
         assert models[1].readiness is ModelReadiness.READY
 
+    @pytest.mark.caught_bug
     def test_truncated_blob_is_invalid_even_with_gguf_header(self, make_config):
         config = make_config()
         write_manifest(config, size=10000)
         write_blob(config, DIGEST_A)
         assert scan_one(config).readiness is ModelReadiness.INVALID
 
+    @pytest.mark.caught_bug
     def test_non_utf8_manifest_does_not_abort_scan(self, make_config):
         config = make_config()
         path = write_manifest(config)
@@ -322,6 +325,7 @@ class TestImportValidation:
         assert not report.complete
         assert report.errors
 
+    @pytest.mark.caught_bug
     def test_digest_cannot_escape_blob_directory(self, make_config, tmp_path):
         config = make_config()
         outside = tmp_path / "outside.gguf"

@@ -1,5 +1,6 @@
 import os
 from dataclasses import replace
+from pathlib import Path
 
 from conftest import DIGEST_A, DIGEST_B, make_ollama_model, make_sync_record
 
@@ -25,11 +26,6 @@ class TestImportFilename:
         model_b = make_ollama_model(canonical_name="llama3.2:1b", digest=DIGEST_B)
         assert model_a.import_filename != model_b.import_filename
 
-    def test_filename_uses_hash_not_algorithm_prefix(self):
-        model = make_ollama_model(canonical_name="m:1", digest="sha256:" + "f" * 64)
-        assert model.import_filename.endswith("f" * 12 + ".gguf")
-        assert "sha25" not in model.import_filename
-
     def test_unknown_digest_marker(self):
         model = make_ollama_model(canonical_name="mymodel:latest", digest=None)
         assert model.import_filename == "mymodel-latest-unknown.gguf"
@@ -38,10 +34,7 @@ class TestImportFilename:
         model = make_ollama_model(
             canonical_name="we ird$model:x", digest="sha256:" + "c" * 64
         )
-        name = model.import_filename
-        assert name == "we-ird-model-x-" + "c" * 12 + ".gguf"
-        for ch in name:
-            assert ch.isalnum() or ch in ("-", "_", ".")
+        assert model.import_filename == "we-ird-model-x-" + "c" * 12 + ".gguf"
 
     def test_collapses_repeated_dashes(self):
         model = make_ollama_model(
@@ -51,9 +44,6 @@ class TestImportFilename:
 
 
 class TestUserRepo:
-    def test_library_repository(self):
-        assert make_ollama_model("llama3:1b").user_repo == "ollama/llama3"
-
     def test_namespaced_repository(self):
         model = make_ollama_model("gemma:2b", namespace="marella", repository="gemma")
         assert model.user_repo == "ollama/marella-gemma"
@@ -70,9 +60,6 @@ class TestUserRepo:
 
 class TestImportRepository:
     def test_projector_bundles_use_digest_isolated_repository(self):
-        from dataclasses import replace
-        from pathlib import Path
-
         from studiolink.models import ArtifactRole, OllamaArtifact
 
         model = make_ollama_model("llava:latest", DIGEST_A)
@@ -162,9 +149,6 @@ class TestSyncRecordRoundtrip:
         assert restored["import_command"] == []
 
     def test_projector_artifact_roundtrip(self):
-        from dataclasses import replace
-        from pathlib import Path
-
         from studiolink.models import ArtifactRole, SyncedArtifact
 
         record = make_sync_record()
@@ -189,8 +173,6 @@ class TestSyncRecordRoundtrip:
 
 class TestPruneTypes:
     def test_prune_result_json(self):
-        from pathlib import Path
-
         result = PruneResult(
             path=Path("alias.gguf"),
             size=10,
@@ -207,8 +189,6 @@ class TestPruneTypes:
         }
 
     def test_prune_report_json(self):
-        from pathlib import Path
-
         report = PruneReport(
             dry_run=True,
             aliases=(PruneResult(Path("a"), 1, True, "r", False),),

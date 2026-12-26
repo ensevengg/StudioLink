@@ -107,20 +107,13 @@ class TestParserMatrix:
         assert exit_info.value.code == 2
         assert "invalid choice" in err(capsys)
 
-    def test_verbose_flag_after_subcommand(self, fake_service, caplog):
+    @pytest.mark.parametrize(
+        "argv", [["scan", "-v"], ["-v", "scan"], ["scan", "--verbose"]]
+    )
+    def test_verbose_flag_in_any_position(self, fake_service, caplog, argv):
         # Regression: `sdl scan -v` used to fail with "Invalid command".
         caplog.set_level(logging.DEBUG, logger="studiolink")
-        assert cli.main(["scan", "-v"]) == 0
-        debug_records = [
-            r
-            for r in caplog.records
-            if r.name == "studiolink" and r.levelno == logging.DEBUG
-        ]
-        assert debug_records, "expected debug logging to be enabled"
-
-    def test_verbose_flag_before_subcommand(self, fake_service, caplog):
-        caplog.set_level(logging.DEBUG, logger="studiolink")
-        assert cli.main(["-v", "scan"]) == 0
+        assert cli.main(argv) == 0
         debug_records = [
             r
             for r in caplog.records
@@ -137,14 +130,6 @@ class TestParserMatrix:
             if r.name == "studiolink" and r.levelno == logging.DEBUG
         ]
         assert not debug_records
-
-    def test_verbose_long_form(self, fake_service, caplog):
-        caplog.set_level(logging.DEBUG, logger="studiolink")
-        assert cli.main(["scan", "--verbose"]) == 0
-        assert any(
-            r.name == "studiolink" and r.levelno == logging.DEBUG
-            for r in caplog.records
-        )
 
 
 class TestSyncCommand:

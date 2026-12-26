@@ -29,6 +29,7 @@ from studiolink.models import (  # noqa: E402
 )
 
 MODEL_MEDIA_TYPE = "application/vnd.ollama.image.model"
+PROJECTOR_MEDIA_TYPE = "application/vnd.ollama.image.projector"
 DIGEST_A = "sha256:" + "a" * 64
 DIGEST_B = "sha256:" + "b" * 64
 
@@ -109,6 +110,26 @@ def write_manifest(
         }
     manifest_path.write_text(json.dumps(content), encoding="utf-8")
     return manifest_path
+
+
+def write_bundle_manifest(
+    config: StudioLinkConfig,
+    model_digest: str,
+    projector_digest: str,
+    *,
+    model_first: bool = True,
+    tag: str = "1b",
+) -> Path:
+    """Write a llava manifest holding a model layer and a projector layer."""
+    layers = [
+        {"mediaType": MODEL_MEDIA_TYPE, "digest": model_digest},
+        {"mediaType": PROJECTOR_MEDIA_TYPE, "digest": projector_digest},
+    ]
+    if not model_first:
+        layers.reverse()
+    return write_manifest(
+        config, repository="llava", tag=tag, content={"layers": layers}
+    )
 
 
 def make_ollama_model(

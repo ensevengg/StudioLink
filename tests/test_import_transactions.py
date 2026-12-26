@@ -15,6 +15,7 @@ from studiolink.models import LinkMode
 from studiolink.service import StudioLinkService
 
 
+@pytest.mark.caught_bug
 @pytest.mark.parametrize("failure", ["disk-full", "timeout", "interrupt"])
 def test_partial_cli_copy_is_removed_and_retry_works(make_config, monkeypatch, failure):
     config = make_config()
@@ -108,6 +109,7 @@ def test_publication_never_overwrites_existing_destination(tmp_path):
     assert staged.read_bytes() == b"GGUFnew"
 
 
+@pytest.mark.caught_bug
 def test_copy_publication_works_without_filesystem_hardlinks(tmp_path, monkeypatch):
     import os
 

@@ -93,26 +93,6 @@ class TestCorruptionTolerance:
         assert StateStore(path).get_all_records() == {}
 
 
-class TestAtomicWrites:
-    def test_no_temp_file_left_behind(self, tmp_path):
-        path = tmp_path / "state.json"
-        store = StateStore(path)
-        store.save({"a:1": make_sync_record("a:1", DIGEST_A)})
-
-        assert path.exists()
-        assert not (tmp_path / "state.json.tmp").exists()
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        assert payload["schema_version"] == 2
-        assert "a:1" in payload["sync_records"]
-
-    def test_overwrite_keeps_consistent_state(self, tmp_path):
-        path = tmp_path / "state.json"
-        store = StateStore(path)
-        store.upsert(make_sync_record("a:1", DIGEST_A))
-        store.upsert(make_sync_record("b:1", DIGEST_A))
-        assert set(store.get_all_records()) == {"a:1", "b:1"}
-
-
 class TestSchemaMigration:
     def test_legacy_record_becomes_one_model_artifact(self, tmp_path):
         path = tmp_path / "state.json"

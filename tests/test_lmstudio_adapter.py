@@ -9,6 +9,7 @@ from studiolink.lmstudio_adapter import LMStudioAdapter, LMStudioError
 from studiolink.models import LinkMode
 
 
+@pytest.mark.caught_bug
 def test_os_error_has_actionable_cli_message(make_config, monkeypatch):
     def missing(*args, **kwargs):
         raise FileNotFoundError("missing lms binary")
@@ -18,6 +19,7 @@ def test_os_error_has_actionable_cli_message(make_config, monkeypatch):
         LMStudioAdapter(make_config()).get_version()
 
 
+@pytest.mark.caught_bug
 def test_import_failure_includes_stdout(make_config, monkeypatch):
     def failure(*args, **kwargs):
         raise subprocess.CalledProcessError(

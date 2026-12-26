@@ -7,29 +7,19 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import DIGEST_A, DIGEST_B, FakeLMStudio, write_blob, write_manifest
+from conftest import (
+    DIGEST_A,
+    DIGEST_B,
+    FilesystemLMStudio,
+    write_blob,
+    write_manifest,
+)
 
 import studiolink.config as config_module
 import studiolink.files as files_module
 from studiolink.models import LinkMode
 from studiolink.service import StudioLinkService
 from studiolink.transactions import MARKER, TRANSACTIONS, recover_imports
-
-
-class FilesystemLMStudio(FakeLMStudio):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-
-
-@pytest.fixture
-def library(make_config):
-    config = make_config()
-    adapter = FilesystemLMStudio(config)
-    service = StudioLinkService(config=config, lmstudio=adapter)
-    manifest = write_manifest(config)
-    blob = write_blob(config, DIGEST_A)
-    return config, service, adapter, manifest, blob
 
 
 def renumber_devices(config):

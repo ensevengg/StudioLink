@@ -15,6 +15,7 @@ def destination(config, model):
     return config.lmstudio_models_dir / model.user_repo / model.import_filename
 
 
+@pytest.mark.caught_bug
 def test_deleted_destination_is_detected_and_repaired(library):
     config, service, adapter, _, _ = library
     service.sync(sync_all=True)
@@ -25,6 +26,7 @@ def test_deleted_destination_is_detected_and_repaired(library):
     assert target.is_file()
 
 
+@pytest.mark.caught_bug
 def test_changing_link_mode_is_not_silently_skipped(library):
     config, service, _, _, blob = library
     service.sync(sync_all=True, link_mode=LinkMode.COPY)
@@ -33,6 +35,7 @@ def test_changing_link_mode_is_not_silently_skipped(library):
     assert destination(config, service.scan()[0]).samefile(blob)
 
 
+@pytest.mark.caught_bug
 def test_failed_import_does_not_pin_blob(library):
     config, service, adapter, _, blob = library
     model = service.scan()[0]
@@ -43,6 +46,7 @@ def test_failed_import_does_not_pin_blob(library):
     assert blob.stat().st_nlink == 1
 
 
+@pytest.mark.caught_bug
 def test_repull_does_not_leave_old_imports(library):
     config, service, _, _, old_blob = library
     service.sync(sync_all=True)
@@ -56,6 +60,7 @@ def test_repull_does_not_leave_old_imports(library):
     assert old_blob.stat().st_nlink == 1
 
 
+@pytest.mark.caught_bug
 @pytest.mark.parametrize("mode", list(LinkMode))
 def test_prune_removes_managed_destination_and_state(library, mode):
     config, service, _, manifest, blob = library
@@ -69,6 +74,7 @@ def test_prune_removes_managed_destination_and_state(library, mode):
     assert list(config.import_staging_dir.glob("*.gguf")) == []
 
 
+@pytest.mark.caught_bug
 def test_unavailable_library_does_not_destroy_aliases(library):
     config, service, _, _, _ = library
     service.sync(sync_all=True, link_mode=LinkMode.SYMBOLIC_LINK)
@@ -82,6 +88,7 @@ def test_unavailable_library_does_not_destroy_aliases(library):
     assert target.is_file()
 
 
+@pytest.mark.caught_bug
 def test_sync_recovers_after_state_loss_without_reimport(library):
     config, service, adapter, _, _ = library
     service.sync(sync_all=True)
@@ -91,6 +98,7 @@ def test_sync_recovers_after_state_loss_without_reimport(library):
     assert service.state.get_all_records()
 
 
+@pytest.mark.caught_bug
 @pytest.mark.parametrize("first", list(LinkMode))
 @pytest.mark.parametrize("second", list(LinkMode))
 def test_state_loss_and_mode_change_recovers_verified_import(library, first, second):
@@ -115,6 +123,7 @@ def test_state_loss_does_not_adopt_unrelated_file(library):
     assert target.read_bytes() == b"other content"
 
 
+@pytest.mark.caught_bug
 def test_converting_identical_tags_to_copy_reuses_one_copy(library):
     config, service, _, _, blob = library
     write_manifest(config, tag="another")
@@ -127,6 +136,7 @@ def test_converting_identical_tags_to_copy_reuses_one_copy(library):
     assert not targets[0].samefile(blob)
 
 
+@pytest.mark.caught_bug
 def test_direct_tags_sharing_a_target_can_change_to_copy(library):
     config, service, _, _, blob = library
     write_manifest(config, tag="another")
@@ -251,6 +261,7 @@ def test_replaced_blob_same_digest_is_relinked(library):
     assert destination(config, service.scan()[0]).samefile(blob)
 
 
+@pytest.mark.caught_bug
 def test_copy_tags_share_one_destination_allocation(library):
     config, service, _, _, blob = library
     write_manifest(config, tag="latest")
@@ -263,6 +274,7 @@ def test_copy_tags_share_one_destination_allocation(library):
     assert not targets[0].samefile(blob)
 
 
+@pytest.mark.caught_bug
 def test_dry_run_does_not_replace_existing_alias(library):
     config, service, _, _, blob = library
     service.sync(sync_all=True)
@@ -286,6 +298,7 @@ def test_sync_and_prune_do_not_overlap(library):
     assert service.sync(sync_all=True)[0].status == "synced"
 
 
+@pytest.mark.caught_bug
 def test_repull_keeps_alias_shared_by_other_model(library):
     config, service, _, original_manifest, _ = library
     original_manifest.unlink()
@@ -303,6 +316,7 @@ def test_repull_keeps_alias_shared_by_other_model(library):
     assert target.is_file()
 
 
+@pytest.mark.caught_bug
 def test_failed_old_cleanup_can_be_retried_without_new_copy(library, monkeypatch):
     config, service, adapter, _, _ = library
     service.sync(sync_all=True, link_mode=LinkMode.COPY)
@@ -323,6 +337,7 @@ def test_failed_old_cleanup_can_be_retried_without_new_copy(library, monkeypatch
     assert len(adapter.calls) == 2
 
 
+@pytest.mark.caught_bug
 @pytest.mark.parametrize("mode", [LinkMode.HARD_LINK, LinkMode.COPY])
 def test_sync_recovers_after_models_directory_is_moved(library, mode):
     from dataclasses import replace
