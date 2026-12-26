@@ -206,16 +206,20 @@ def test_noop_sync_lists_once(env, bundles):
     assert sleeps == []
 
 
-def test_fresh_bundles_each_get_an_inventory_after_their_import(env):
-    config, lms, syncer, _ = env
+def test_fresh_bundles_share_an_inventory_after_the_last_import(env):
+    config, lms, syncer, sleeps = env
     for index in range(3):
         add_bundle(config, f"vis{index}", index)
 
     results = run(syncer, config)
 
     assert set(statuses(results).values()) == {"synced"}
-    assert lms.ls_calls == 3
+    # They replace nothing, so one listing after the last import answers all.
+    assert lms.ls_calls == 1
+    assert sleeps == []
     assert lms.confirmed == 3
+    records = StateStore(config.state_file).get_all_records()
+    assert all(record.vision_confirmed for record in records.values())
 
 
 def test_refused_bundles_share_one_retry_budget(env):
@@ -263,10 +267,10 @@ def test_bundle_indexed_late_is_confirmed(env):
     results = run(syncer, config)
 
     assert set(statuses(results).values()) == {"synced"}
-    # Each import starts a new inventory and a new budget, so every bundle
-    # waits out the lag on its own: 4 listings, 3 sleeps each.
-    assert lms.ls_calls == 12
-    assert len(sleeps) == 9
+    # The new bundles are checked together after the last import, so they
+    # wait out the lag once: 4 listings, 3 sleeps.
+    assert lms.ls_calls == 4
+    assert len(sleeps) == 3
 
 
 def test_inventory_failure_is_not_cached(env):
@@ -521,6 +525,10 @@ def test_file_change_mid_sync_is_checked_afresh(env, monkeypatch):
 class PerBundleSyncer(Syncer):
     """The check as on main: every bundle lists for itself, with its own retries."""
 
+    def _sync_one(self, *args, **kwargs):
+        kwargs["defer"] = False  # Checked in its own turn, right after import.
+        return super()._sync_one(*args, **kwargs)
+
     def _vision_bundle_is_indexed(self, record):
         for attempt in range(INVENTORY_ATTEMPTS):
             if syncer_module.bundle_is_indexed(
@@ -547,6 +555,18 @@ def _world(base: Path, syncer_class):
     )
     lms = LibraryLMStudio(config)
     return config, lms, syncer_class(config, lms, StateStore(config.state_file))
+
+
+def _files(config) -> set[str]:
+    """Every library and staging file, as seen from the world's directory."""
+    base = config.ollama_models_dir.parent.parent
+    roots = (config.lmstudio_models_dir, config.state_dir, config.ollama_models_dir)
+    return {
+        path.relative_to(base).as_posix()
+        for root in roots
+        for path in root.rglob("*")
+        if not path.is_dir()
+    }
 
 
 def _outcome(config, results) -> str:
@@ -647,10 +667,14 @@ def test_matches_per_bundle_listing(tmp_path, monkeypatch):
                     if path is not None:
                         path.unlink(missing_ok=True)
                 lms.ls_calls = 0
+                before = _files(config)
                 results = syncer.sync(
                     scan(config), mode, ImportMode.ALIAS, False, keep_existing_mode=keep
                 )
-                outcomes.append((_outcome(config, results), lms.ls_calls))
+                deleted = sorted(before - _files(config))
+                outcomes.append(
+                    (_outcome(config, results) + repr(deleted), lms.ls_calls)
+                )
             (shared, shared_calls), (main, main_calls) = outcomes
             if shared != main:
                 at = next(i for i, (x, y) in enumerate(zip(shared, main)) if x != y)
@@ -704,3 +728,189 @@ def test_unchanged_bundle_indexed_after_the_shared_wait(env):
     record = StateStore(config.state_file).get_record("vis1:1b")
     assert record is not None and record.vision_confirmed
     assert _snapshot(config.lmstudio_models_dir) == files
+
+
+def _state(config) -> dict:
+    return json.loads(config.state_file.read_text())
+
+
+def test_single_fresh_bundle_checks_as_before(tmp_path, monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(syncer_module.time, "sleep", sleeps.append)
+    outcomes = []
+    for syncer_class in (Syncer, PerBundleSyncer):
+        config, lms, syncer = _world(tmp_path / syncer_class.__name__, syncer_class)
+        add_plain(config, "plain", 0)
+        add_bundle(config, "vis0", 0)  # Scanned last: its import is the last change.
+        lms.lag = 2
+        saves = []
+        monkeypatch.setattr(syncer.state, "save", _recording(syncer.state, saves))
+        results = run(syncer, config)
+        outcomes.append((_outcome(config, results), lms.ls_calls, len(sleeps), saves))
+        sleeps.clear()
+
+    (shared, *counts, saves), (main, *main_counts, main_saves) = outcomes
+    assert shared == main
+    assert counts == main_counts == [3, 2]
+    # The bundle's record is saved unconfirmed first, then confirmed.
+    plain = {"plain:1b": True}
+    assert main_saves == [plain, plain | {"vis0:1b": True}]
+    assert saves == [plain, plain | {"vis0:1b": False}, plain | {"vis0:1b": True}]
+
+
+def _recording(store, saves):
+    save = store.save
+
+    def recording(records):
+        saves.append({name: r.vision_confirmed for name, r in records.items()})
+        return save(records)
+
+    return recording
+
+
+def test_new_bundles_wait_unconfirmed_and_a_rerun_finishes(env, monkeypatch):
+    config, lms, syncer, _ = env
+    for index in range(3):
+        add_bundle(config, f"vis{index}", index)
+    add_plain(config, "plain", 0)
+
+    def interrupted(self, pending, records):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Syncer, "_confirm_pending", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            run(syncer, config)
+    records = StateStore(config.state_file).get_all_records()
+    assert len(records) == 4
+    assert [r.vision_confirmed for name, r in sorted(records.items())] == [
+        True,
+        False,
+        False,
+        False,
+    ]
+    files = _snapshot(config.lmstudio_models_dir)
+    imports = len(lms.calls)
+    lms.ls_calls = 0
+
+    # The unconfirmed records are re-verified on the import path, each with
+    # its own listing, and nothing is imported again or deleted.
+    results = statuses(run(syncer, config))
+
+    assert results == {"plain": "skipped", **{f"vis{i}": "synced" for i in range(3)}}
+    assert len(lms.calls) == imports
+    assert lms.ls_calls == 3
+    assert _snapshot(config.lmstudio_models_dir) == files
+    records = StateStore(config.state_file).get_all_records()
+    assert all(record.vision_confirmed for record in records.values())
+
+
+def test_changed_file_of_a_pending_bundle_is_not_reported_synced(env, monkeypatch):
+    config, lms, syncer, _ = env
+    add_bundle(config, "vis0", 0)
+    add_plain(config, "vis1", 1)
+    root = config.lmstudio_models_dir
+
+    def replace_projector():
+        (projector,) = root.rglob("mmproj-*.gguf")
+        projector.unlink()
+        projector.write_bytes(b"someone else's file")
+
+    after_model(monkeypatch, "vis0", replace_projector)
+
+    results = run(syncer, config)
+
+    assert statuses(results) == {"vis0": "error", "vis1": "synced"}
+    assert "changed before LM Studio confirmed" in results[0].message
+    record = StateStore(config.state_file).get_record("vis0:1b")
+    assert record is not None and not record.vision_confirmed
+    # The next sync will not overwrite a file it did not create.
+    results = run(syncer, config)
+    assert statuses(results) == {"vis0": "error", "vis1": "skipped"}
+    assert "not verified" in results[0].message
+    assert next(root.rglob("mmproj-*.gguf")).read_bytes() == b"someone else's file"
+
+
+def test_removed_projector_of_a_pending_bundle_is_not_reported_synced(env, monkeypatch):
+    config, lms, syncer, _ = env
+    add_bundle(config, "vis0", 0)
+    root = config.lmstudio_models_dir
+    after_model(monkeypatch, "vis0", lambda: next(root.rglob("mmproj-*.gguf")).unlink())
+
+    assert statuses(run(syncer, config)) == {"vis0": "error"}
+    assert statuses(run(syncer, config)) == {"vis0": "synced"}
+
+
+def test_fresh_bundles_failing_inventory_and_refusal(env):
+    config, lms, syncer, sleeps = env
+    for index in range(3):
+        add_bundle(config, f"vis{index}", index)
+    lms.fail = True
+
+    results = run(syncer, config)
+
+    assert all("inventory unavailable" in result.message for result in results)
+    assert lms.ls_calls == 3  # One try per bundle, as before.
+    records = StateStore(config.state_file).get_all_records()
+    assert len(records) == 3
+    assert not any(record.vision_confirmed for record in records.values())
+
+    config.state_file.unlink()
+    lms.fail, lms.ls_calls = False, 0
+    lms.refused_names = {"vis0", "vis1", "vis2"}
+    results = run(syncer, config)
+
+    assert all("vision-capable" in result.message for result in results)
+    assert lms.ls_calls == INVENTORY_ATTEMPTS
+    assert len(sleeps) == INVENTORY_ATTEMPTS - 1
+    records = StateStore(config.state_file).get_all_records()
+    assert len(records) == 3
+    assert not any(record.vision_confirmed for record in records.values())
+
+
+def test_copied_bundle_is_confirmed_before_the_next_copy(env, monkeypatch):
+    config, lms, syncer, _ = env
+    add_bundle(config, "vis0", 0)
+    add_bundle(config, "vis1", 1)
+    seen = []
+    after_model(
+        monkeypatch,
+        "vis1",
+        lambda: seen.append(
+            StateStore(config.state_file).get_record("vis0:1b").vision_confirmed
+        ),
+    )
+
+    assert statuses(run(syncer, config, LinkMode.COPY)) == {
+        "vis0": "synced",
+        "vis1": "synced",
+    }
+    assert seen == [True]
+    assert lms.ls_calls == 2
+
+
+def test_model_named_twice_is_checked_in_its_own_turn(env):
+    config, lms, syncer, _ = env
+    add_bundle(config, "vis0", 0)
+    (model,) = scan(config)
+
+    results = syncer.sync([model, model], LinkMode.HARD_LINK, ImportMode.ALIAS, False)
+
+    assert [r.status for r in results] == ["synced", "skipped"]
+    assert lms.ls_calls == 1
+
+
+def test_new_bundle_among_unchanged_ones_lists_once(env):
+    config, lms, syncer, sleeps = env
+    add_bundle(config, "vis1", 1)
+    add_bundle(config, "vis2", 2)
+    run(syncer, config)
+    add_bundle(config, "vis0", 0)  # Scanned first, checked last.
+    lms.ls_calls = 0
+
+    results = statuses(run(syncer, config))
+
+    assert results == {"vis0": "synced", "vis1": "skipped", "vis2": "skipped"}
+    # The listing vis1 fetched after vis0's import also answers vis0.
+    assert lms.ls_calls == 1
+    assert sleeps == []
