@@ -6,15 +6,16 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from studiolink.models import LinkMode
 
 
-def _expand_path(env_name: str, default: Path) -> Path:
+def _expand_path(env_name: str, default: Callable[[], Path]) -> Path:
     raw = os.environ.get(env_name)
-    return Path(raw).expanduser() if raw else default.expanduser()
+    return Path(raw).expanduser() if raw else default().expanduser()
 
 
 # Where Linux Ollama installs keep models: the official install script runs the
@@ -157,17 +158,19 @@ class StudioLinkConfig:
         # StudioLink-specific override is set.
         ollama_models_dir = _expand_path(
             "STUDIOLINK_OLLAMA_MODELS_DIR",
-            _expand_path("OLLAMA_MODELS", _default_ollama_models_dir(home)),
+            lambda: _expand_path(
+                "OLLAMA_MODELS", lambda: _default_ollama_models_dir(home)
+            ),
         )
-        state_dir = _expand_path("STUDIOLINK_STATE_DIR", home / ".studiolink")
+        state_dir = _expand_path("STUDIOLINK_STATE_DIR", lambda: home / ".studiolink")
         return cls(
             ollama_exe=_expand_path(
                 "STUDIOLINK_OLLAMA_EXE",
-                _default_ollama_exe(home),
+                lambda: _default_ollama_exe(home),
             ),
             lms_exe=_expand_path(
                 "STUDIOLINK_LMS_EXE",
-                _default_lms_exe(home),
+                lambda: _default_lms_exe(home),
             ),
             ollama_models_dir=ollama_models_dir,
             ollama_manifests_dir=ollama_models_dir / "manifests",
@@ -175,7 +178,7 @@ class StudioLinkConfig:
             ollama_blobs_dir=ollama_models_dir / "blobs",
             lmstudio_models_dir=_expand_path(
                 "STUDIOLINK_LMSTUDIO_MODELS_DIR",
-                lmstudio_models_directory(home),
+                lambda: lmstudio_models_directory(home),
             ),
             state_dir=state_dir,
             state_file=state_dir / "state.json",
