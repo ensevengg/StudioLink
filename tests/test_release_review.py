@@ -118,7 +118,6 @@ class TestStoreSelection:
             config,
             ollama_models_dir=other,
             ollama_manifests_dir=other / "manifests",
-            ollama_manifests_v2_dir=other / "manifests-v2",
             ollama_blobs_dir=other / "blobs",
         )
         adapter.config = switched

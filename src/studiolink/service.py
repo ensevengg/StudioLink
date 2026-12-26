@@ -9,30 +9,27 @@ from typing import TYPE_CHECKING
 from studiolink.config import StudioLinkConfig
 from studiolink.files import (
     IN_USE,
+    SymlinkReferences,
     artifact_destination,
     choose_link_mode,
     explain,
+    is_synced,
     open_elsewhere,
     owns_destination,
     remove_empty_parents,
-    symlink_references,
 )
 from studiolink.lmstudio_adapter import LMStudioAdapter, LMStudioError
 from studiolink.models import (
-    ArtifactRole,
     DoctorCheck,
     ImportMode,
     LinkMode,
     LMStudioModel,
     ModelReadiness,
     OllamaModel,
-    OllamaScanReport,
     PruneReport,
     PruneResult,
     SyncRecord,
     SyncResult,
-    is_synced,
-    model_artifacts,
 )
 from studiolink.ollama_adapter import OllamaAdapter
 from studiolink.state import StateStore
@@ -75,27 +72,14 @@ class StudioLinkService:
         self.state = StateStore(self.config.state_file)
 
     def scan(self) -> list[OllamaModel]:
-        report = self.scan_report()
-        return list(report.models)
-
-    def scan_report(self) -> OllamaScanReport:
-        logger.debug(
-            "Scanning Ollama manifests at %s and %s",
-            self.config.ollama_manifests_v2_path,
-            self.config.ollama_manifests_dir,
-        )
-        report = self.ollama.scan_report()
-        logger.debug("Discovered %d model(s)", len(report.models))
-        return report
+        return list(self.ollama.scan_report().models)
 
     def status(self) -> list[StatusEntry]:
         models = self.scan()
         records = self.state.get_all_records()
         needs_inventory = any(
             model.readiness is not ModelReadiness.INVALID
-            and any(
-                artifact.role is ArtifactRole.PROJECTOR for artifact in model.artifacts
-            )
+            and model.has_projector
             and records.get(model.canonical_name) is not None
             for model in models
         )
@@ -133,30 +117,24 @@ class StudioLinkService:
         import_mode: ImportMode = ImportMode.ALIAS,
         dry_run: bool = False,
     ) -> list[SyncResult]:
+        discovered = self.scan()
+        if sync_all:
+            selected = discovered
+        else:
+            selected = self._select_models(discovered, model_names or [])
+        mode = link_mode or self.config.default_link_mode
+        automatic = mode is None
+        reason = "set by flag or config"
+        if mode is None:
+            mode, reason = self.default_link_mode()
         logger.debug(
-            "Starting sync: sync_all=%s, link_mode=%s, import_mode=%s, dry_run=%s",
-            sync_all,
-            link_mode,
+            "Syncing %s: link_mode=%s (%s), import_mode=%s, dry_run=%s",
+            [m.canonical_name for m in selected],
+            mode,
+            reason,
             import_mode,
             dry_run,
         )
-
-        discovered = self.scan()
-
-        if sync_all:
-            selected = discovered
-            logger.debug("Syncing all %d discovered model(s)", len(selected))
-        else:
-            selected = self._select_models(discovered, model_names or [])
-            logger.debug(
-                "Syncing selected model(s): %s", [m.canonical_name for m in selected]
-            )
-
-        mode = link_mode or self.config.default_link_mode
-        automatic = mode is None
-        if mode is None:
-            mode, reason = self.default_link_mode()
-            logger.debug("Automatic link mode: %s (%s)", mode, reason)
         syncer = Syncer(self.config, self.lmstudio, self.state)
         return syncer.sync(
             selected, mode, import_mode, dry_run, keep_existing_mode=automatic
@@ -175,7 +153,7 @@ class StudioLinkService:
             return self._prune_locked(dry_run=dry_run)
 
     def _prune_locked(self, *, dry_run: bool) -> PruneReport:
-        scan = self.scan_report()
+        scan = self.ollama.scan_report()
         if not scan.source_available or not self.config.ollama_blobs_dir.is_dir():
             details = "; ".join(scan.errors) or "blobs directory is unavailable"
             raise RuntimeError(f"Ollama library could not be scanned: {details}")
@@ -196,7 +174,7 @@ class StudioLinkService:
 
         def superseded(record: SyncRecord, model: OllamaModel) -> bool:
             # A partial bundle record is a subset of the model, not obsolete.
-            wanted = {(a.role, a.digest) for a in model_artifacts(model)}
+            wanted = {(a.role, a.digest) for a in model.artifacts}
             return any((a.role, a.digest) not in wanted for a in record.artifacts)
 
         blobs_dir = self.config.ollama_blobs_dir.resolve()
@@ -251,11 +229,16 @@ class StudioLinkService:
             for artifact in record.artifacts
         }
         recovered = recover_imports(root, dry_run=dry_run)
-        references = symlink_references(root)
+        references = SymlinkReferences(root)
+        if references.errors:
+            raise RuntimeError(
+                f"Could not scan {root} for symbolic links, so nothing was removed: "
+                + "; ".join(references.errors)
+            )
         expected = {
             model.artifact_import_filename(artifact): (model, artifact.blob_path)
             for model in models
-            for artifact in model_artifacts(model)
+            for artifact in model.artifacts
         }
         imports: list[PruneResult] = list(recovered)
         aliases: list[PruneResult] = []
@@ -457,46 +440,34 @@ class StudioLinkService:
             self._leftover_transactions_check(),
         ]
 
-        try:
-            version = self.lmstudio.get_version()
-            logger.debug("Doctor: LM Studio version = %s", version)
-            checks.append(
-                DoctorCheck(
-                    "lm studio cli version",
-                    version is not None,
-                    version or "no version output",
-                )
-            )
-        except Exception as exc:
-            logger.debug("Doctor: LM Studio version check failed: %s", exc)
-            checks.append(DoctorCheck("lm studio cli version", False, str(exc)))
+        def probe(name, call, describe) -> DoctorCheck:
+            # A broken lms must show up as a failed check, not end the report.
+            try:
+                return DoctorCheck(name, *describe(call()))
+            except Exception as exc:
+                logger.debug("Doctor: %s check failed: %s", name, exc)
+                return DoctorCheck(name, False, str(exc))
 
-        try:
-            capabilities = self.lmstudio.get_import_capabilities()
-            logger.debug("Doctor: LM Studio import capabilities = %s", capabilities)
-            checks.append(
-                DoctorCheck(
-                    "lm studio import capabilities",
-                    bool(capabilities),
-                    ", ".join(sorted(c.value for c in capabilities)) or "none",
-                )
-            )
-        except Exception as exc:
-            logger.debug("Doctor: LM Studio capabilities check failed: %s", exc)
-            checks.append(DoctorCheck("lm studio import capabilities", False, str(exc)))
-
-        try:
-            inventory = self.lmstudio.list_models()
-            checks.append(
-                DoctorCheck(
-                    "lm studio model inventory",
-                    True,
-                    f"{len(inventory)} model(s) indexed",
-                )
-            )
-        except Exception as exc:
-            logger.debug("Doctor: LM Studio inventory check failed: %s", exc)
-            checks.append(DoctorCheck("lm studio model inventory", False, str(exc)))
+        checks += [
+            probe(
+                "lm studio cli version",
+                self.lmstudio.get_version,
+                lambda version: (version is not None, version or "no version output"),
+            ),
+            probe(
+                "lm studio import capabilities",
+                self.lmstudio.get_import_capabilities,
+                lambda found: (
+                    bool(found),
+                    ", ".join(sorted(c.value for c in found)) or "none",
+                ),
+            ),
+            probe(
+                "lm studio model inventory",
+                self.lmstudio.list_models,
+                lambda inventory: (True, f"{len(inventory)} model(s) indexed"),
+            ),
+        ]
 
         models = self.scan()
         checks.append(
@@ -600,9 +571,7 @@ class StudioLinkService:
         root = self.config.lmstudio_models_dir
         if record is None or not is_synced(model, record, root):
             return False
-        if not any(
-            artifact.role is ArtifactRole.PROJECTOR for artifact in model.artifacts
-        ):
+        if not model.has_projector:
             return True
         return inventory is not None and bundle_is_indexed(record, root, inventory)
 

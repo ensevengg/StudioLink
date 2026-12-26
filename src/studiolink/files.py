@@ -1,4 +1,4 @@
-"""Verify and remove only files belonging to a tracked import."""
+"""Verify, link and safely remove import files."""
 
 from __future__ import annotations
 
@@ -8,10 +8,15 @@ import shutil
 import sys
 from collections.abc import Collection
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from studiolink.models import LinkMode, OllamaArtifact, SyncedArtifact, SyncRecord
+from studiolink.models import (
+    LinkMode,
+    ModelReadiness,
+    OllamaArtifact,
+    OllamaModel,
+    SyncedArtifact,
+    SyncRecord,
+)
 
 logger = logging.getLogger("studiolink")
 
@@ -41,7 +46,7 @@ def link_target(path: Path) -> Path:
 
 
 def same_file(left: Path, right: Path) -> bool:
-    """Check whether two paths reference the same inode (hard link)."""
+    """Whether two paths reach the same file, through hard links or symlinks."""
     try:
         left_stat, right_stat = left.stat(), right.stat()
     except OSError:
@@ -159,8 +164,6 @@ def _is_retimed_hard_link(
     recorded file is still linked to the staging alias or the blob; the alias
     outlives a blob Ollama deleted.
     """
-    from studiolink.models import LinkMode
-
     if (
         record.link_mode is not LinkMode.HARD_LINK
         or artifact.imported_identity is None
@@ -175,8 +178,6 @@ def _is_retimed_hard_link(
 
 
 def owns_destination(record: SyncRecord, artifact: SyncedArtifact, path: Path) -> bool:
-    from studiolink.models import LinkMode
-
     try:
         if artifact.imported_identity is not None:
             return matches_identity(
@@ -210,8 +211,6 @@ def healthy_destination(
     ``compare_contents=False``: the type and size checks are enough there, and
     the identity recorded afterwards makes later checks cheap.
     """
-    from studiolink.models import LinkMode
-
     try:
         if not path.is_file():
             return False
@@ -237,8 +236,6 @@ def intact_destination(
     path: Path, source: OllamaArtifact, mode: LinkMode, artifact: SyncedArtifact
 ) -> bool:
     """Check an import against its Ollama blob, or its own identity if that's gone."""
-    from studiolink.models import ModelReadiness
-
     blob = source.blob_path
     if source.readiness is ModelReadiness.INVALID or blob is None:
         return False
@@ -259,6 +256,35 @@ def intact_destination(
         return False
 
 
+def is_synced(model: OllamaModel, record: SyncRecord | None, models_dir: Path) -> bool:
+    """A saved digest is insufficient: every imported file must still work.
+
+    An import whose Ollama blob has since gone missing still counts while the
+    file is verifiably the one StudioLink created; it needs nothing from Ollama.
+    """
+    if record is None or model.readiness is ModelReadiness.INVALID:
+        return False
+    sources = model.artifacts
+    expected = tuple((artifact.role, artifact.digest) for artifact in sources)
+    actual = tuple((artifact.role, artifact.digest) for artifact in record.artifacts)
+    if not sources or actual != expected:
+        return False
+    if len(sources) > 1 and not record.vision_confirmed:
+        return False
+    try:
+        for source, artifact in zip(sources, record.artifacts):
+            target = artifact_destination(record, artifact, models_dir)
+            # LM Studio does not list files without this extension; ``--direct``
+            # imports made by 0.3.0 and earlier lack it and are made again.
+            if target.suffix != ".gguf":
+                return False
+            if not intact_destination(target, source, record.link_mode, artifact):
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def remove_empty_parents(path: Path, root: Path) -> None:
     """Remove the now-empty repository folders an import lived in, below ``root``."""
     root = root.absolute()
@@ -275,7 +301,7 @@ def remove_import(
     record: SyncRecord, root: Path, staging: Path, *, keep: set[Path]
 ) -> None:
     """Remove an import's files, sparing any a user's own symlink still needs."""
-    references = symlink_references(root, strict=False)
+    references = SymlinkReferences(root)
     if references.errors:
         # Without a full scan a user's link could go unseen; leave the old
         # import in place rather than risk breaking it.
@@ -286,7 +312,6 @@ def remove_import(
             "; ".join(references.errors),
         )
         return
-    removed: set[Path] = set()
     for artifact in record.artifacts:
         path = artifact_destination(record, artifact, root)
         if path not in keep and (path.exists() or path.is_symlink()):
@@ -294,7 +319,7 @@ def remove_import(
                 raise RuntimeError(
                     f"Refusing to remove a changed or unverified import: {path}"
                 )
-            if references.protects(path, removed=removed):
+            if references.protects(path):
                 # A symlink StudioLink did not make still points here; deleting
                 # it could destroy the last copy of the weights.
                 logger.warning(
@@ -303,12 +328,11 @@ def remove_import(
                 )
                 continue
             path.unlink()
-            removed.add(path)
             remove_empty_parents(path, root)
     for artifact in record.artifacts:
         alias = artifact.import_alias_path
         if alias.parent.resolve() == staging.resolve() and alias not in keep:
-            if not references.protects(alias, removed=removed):
+            if not references.protects(alias):
                 alias.unlink(missing_ok=True)
 
 
@@ -384,10 +408,6 @@ class SymlinkReferences:
         self.root = Path(os.path.normcase(os.path.realpath(root)))
         self.errors: list[str] = []
         self._targets: dict[Path, set[Path]] = {}
-
-        def note(exc: OSError) -> None:
-            self.errors.append(str(exc))
-
         # Links, including Windows junctions, are recorded and never entered: a
         # junction pointing back up the tree would loop until paths overflow.
         # Types come from the listing, so files cost no system call each.
@@ -396,7 +416,6 @@ class SymlinkReferences:
             directory = pending.pop()
             links: list[Path] = []
             subdirs: list[str] = []
-            problems: list[OSError] = []
             probe: str | None = None
             try:
                 with os.scandir(directory) as entries:
@@ -408,21 +427,19 @@ class SymlinkReferences:
                             elif entry.is_dir(follow_symlinks=False):
                                 subdirs.append(entry.path)
                         except OSError as exc:
-                            problems.append(exc)
+                            self.errors.append(str(exc))
                 if probe is not None:
                     _check_enterable(probe)
             except OSError as exc:
                 # A folder that could not be read in full; the error alone
                 # already stops any removal.
-                note(exc)
+                self.errors.append(str(exc))
                 continue
-            for problem in problems:
-                note(problem)
             for link in links:
                 try:
                     target = self._key(link_target(link))
                 except OSError as exc:
-                    note(exc)
+                    self.errors.append(str(exc))
                     continue
                 self._targets.setdefault(target, set()).add(link)
             pending.extend(reversed(subdirs))
@@ -458,17 +475,6 @@ class SymlinkReferences:
         if key is None:
             key = self._keys[path] = _canonical(path)
         return key
-
-
-def symlink_references(root: Path, *, strict: bool = True) -> SymlinkReferences:
-    """Find LM Studio links before deleting anything, including untracked ones."""
-    references = SymlinkReferences(root)
-    if strict and references.errors:
-        raise RuntimeError(
-            f"Could not scan {root} for symbolic links, so nothing was removed: "
-            + "; ".join(references.errors)
-        )
-    return references
 
 
 def existing_ancestor(path: Path) -> Path:
@@ -517,8 +523,6 @@ def choose_link_mode(
     Hard links cost no space and survive Ollama deleting the blob; symlinks
     cost no space but break if the blob goes; copies always work.
     """
-    from studiolink.models import LinkMode
-
     if source is None:
         return LinkMode.HARD_LINK, "no Ollama blobs to probe yet"
     failures = [

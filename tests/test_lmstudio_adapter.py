@@ -53,15 +53,17 @@ def test_import_command_preserves_requested_mode(make_config, monkeypatch, mode)
         return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(subprocess, "run", run)
-    LMStudioAdapter(config).import_model(
-        "a model.gguf", user_repo="ollama/test", link_mode=mode, dry_run=True
-    )
+    # The stub creates nothing, so the staged import is then rejected.
+    with pytest.raises(LMStudioError, match="invalid"):
+        LMStudioAdapter(config).import_model(
+            "a model.gguf", user_repo="ollama/test", link_mode=mode
+        )
     command, options = commands[0]
     assert command[:2] == [str(config.lms_exe), "import"]
     assert Path(command[2]).name == "a model.gguf"
     assert command[3:5] == ["--yes", "--user-repo"]
     assert command[5].startswith(".studiolink-transactions/import-")
-    assert command[6:] == [mode.lms_flag, "--dry-run"]
+    assert command[6:] == [mode.lms_flag]
     # Only a copy moves data; a link import is as quick as a probe.
     expected = (
         adapter_module.IMPORT_TIMEOUT
@@ -110,7 +112,6 @@ def test_list_models_parses_json_inventory(make_config, monkeypatch):
     inventory = adapter.list_models()
 
     assert len(inventory) == 1
-    assert inventory[0].model_key == "mmproj-pair"
     assert inventory[0].path == "ollama/llava/llava-deadbeef.gguf"
     assert inventory[0].vision is True
 

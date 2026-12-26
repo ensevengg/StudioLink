@@ -1,7 +1,6 @@
 # Python bytecode and caches
 __pycache__/
 *.py[cod]
-*.pyo
 
 # Virtual environments
 .venv/

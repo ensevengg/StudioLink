@@ -18,7 +18,6 @@ import studiolink.lmstudio_adapter as adapter_module
 from studiolink.config import StudioLinkConfig
 from studiolink.files import destination_path, link_target
 from studiolink.lmstudio_adapter import LMStudioAdapter
-from studiolink.models import model_artifacts
 from studiolink.service import StudioLinkService
 from studiolink.transactions import TRANSACTIONS
 
@@ -74,7 +73,7 @@ def place_foreign_files(config, service, indexes: set[int]) -> None:
     """User files already at the paths StudioLink is about to import to."""
     for model in service.scan():
         if int(model.repository[3:-1]) in indexes:
-            name = model.artifact_import_filename(model_artifacts(model)[0])
+            name = model.artifact_import_filename(model.artifacts[0])
             foreign = destination_path(
                 config.lmstudio_models_dir, model.import_user_repo, name
             )
@@ -103,7 +102,6 @@ def run_plan(
         ollama_manifests_dir=models_dir / "manifests",
         ollama_blobs_dir=models_dir / "blobs",
         lmstudio_models_dir=root / "lmstudio",
-        state_dir=state,
         state_file=state / "state.json",
         import_staging_dir=state / "imports",
     )

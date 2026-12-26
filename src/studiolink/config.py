@@ -6,16 +6,15 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from studiolink.models import LinkMode
 
 
-def _expand_path(env_name: str, default: Callable[[], Path]) -> Path:
+def _env_path(env_name: str) -> Path | None:
     raw = os.environ.get(env_name)
-    return Path(raw).expanduser() if raw else default().expanduser()
+    return Path(raw).expanduser() if raw else None
 
 
 # Where Linux Ollama installs keep models: the official install script runs the
@@ -108,9 +107,8 @@ def _default_ollama_exe(home: Path) -> Path:
 
 
 def _default_lms_exe(home: Path) -> Path:
-    if sys.platform == "win32":
-        return Path(shutil.which("lms") or home / ".lmstudio" / "bin" / "lms.exe")
-    return Path(shutil.which("lms") or home / ".lmstudio" / "bin" / "lms")
+    name = "lms.exe" if sys.platform == "win32" else "lms"
+    return Path(shutil.which("lms") or home / ".lmstudio" / "bin" / name)
 
 
 def lmstudio_models_directory(home: Path) -> Path:
@@ -136,19 +134,14 @@ class StudioLinkConfig:
     ollama_manifests_dir: Path
     ollama_blobs_dir: Path
     lmstudio_models_dir: Path
-    state_dir: Path
     state_file: Path
     import_staging_dir: Path
     # None picks the cheapest mode this machine supports (files.choose_link_mode).
     default_link_mode: LinkMode | None = None
-    # Ollama 0.40+ writes named manifests to manifests-v2/; None derives it
-    # from ollama_models_dir.
-    ollama_manifests_v2_dir: Path | None = None
 
     @property
     def ollama_manifests_v2_path(self) -> Path:
-        if self.ollama_manifests_v2_dir is not None:
-            return self.ollama_manifests_v2_dir
+        """Where Ollama 0.40+ writes named manifests."""
         return self.ollama_models_dir / "manifests-v2"
 
     @classmethod
@@ -156,31 +149,20 @@ class StudioLinkConfig:
         home = Path.home()
         # Honor Ollama's own OLLAMA_MODELS relocation variable unless the
         # StudioLink-specific override is set.
-        ollama_models_dir = _expand_path(
-            "STUDIOLINK_OLLAMA_MODELS_DIR",
-            lambda: _expand_path(
-                "OLLAMA_MODELS", lambda: _default_ollama_models_dir(home)
-            ),
+        ollama_models_dir = (
+            _env_path("STUDIOLINK_OLLAMA_MODELS_DIR")
+            or _env_path("OLLAMA_MODELS")
+            or _default_ollama_models_dir(home)
         )
-        state_dir = _expand_path("STUDIOLINK_STATE_DIR", lambda: home / ".studiolink")
+        state_dir = _env_path("STUDIOLINK_STATE_DIR") or home / ".studiolink"
         return cls(
-            ollama_exe=_expand_path(
-                "STUDIOLINK_OLLAMA_EXE",
-                lambda: _default_ollama_exe(home),
-            ),
-            lms_exe=_expand_path(
-                "STUDIOLINK_LMS_EXE",
-                lambda: _default_lms_exe(home),
-            ),
+            ollama_exe=_env_path("STUDIOLINK_OLLAMA_EXE") or _default_ollama_exe(home),
+            lms_exe=_env_path("STUDIOLINK_LMS_EXE") or _default_lms_exe(home),
             ollama_models_dir=ollama_models_dir,
             ollama_manifests_dir=ollama_models_dir / "manifests",
-            ollama_manifests_v2_dir=ollama_models_dir / "manifests-v2",
             ollama_blobs_dir=ollama_models_dir / "blobs",
-            lmstudio_models_dir=_expand_path(
-                "STUDIOLINK_LMSTUDIO_MODELS_DIR",
-                lambda: lmstudio_models_directory(home),
-            ),
-            state_dir=state_dir,
+            lmstudio_models_dir=_env_path("STUDIOLINK_LMSTUDIO_MODELS_DIR")
+            or lmstudio_models_directory(home),
             state_file=state_dir / "state.json",
             import_staging_dir=state_dir / "imports",
         )

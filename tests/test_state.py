@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from conftest import DIGEST_A, make_sync_record
+from conftest import DIGEST_A, make_sync_record, upsert
 
 from studiolink.models import ArtifactRole, SyncRecord
 from studiolink.state import StateStore
@@ -16,32 +16,24 @@ class TestRoundtrip:
     def test_missing_file_returns_empty(self, tmp_path):
         store = StateStore(tmp_path / "state.json")
         assert store.get_all_records() == {}
-        assert store.get_record("llama3:1b") is None
+        assert store.get_all_records().get("llama3:1b") is None
 
     def test_upsert_and_get(self, tmp_path):
         store = StateStore(tmp_path / "state.json")
         record = make_sync_record("llama3:1b", DIGEST_A)
-        store.upsert(record)
+        upsert(store, record)
 
-        restored = store.get_record("llama3:1b")
+        restored = store.get_all_records().get("llama3:1b")
         assert restored == record
         assert store.get_all_records() == {"llama3:1b": record}
 
-    def test_bulk_save_and_remove(self, tmp_path):
+    def test_bulk_save(self, tmp_path):
         path = tmp_path / "state.json"
         store = StateStore(path)
         first = make_sync_record("a:1", DIGEST_A)
         second = make_sync_record("b:1", DIGEST_A)
         store.save({"a:1": first, "b:1": second})
         assert set(store.get_all_records()) == {"a:1", "b:1"}
-
-        store.remove("a:1")
-        assert set(store.get_all_records()) == {"b:1"}
-
-    def test_save_all_alias(self, tmp_path):
-        store = StateStore(tmp_path / "state.json")
-        store.save_all({"a:1": make_sync_record("a:1", DIGEST_A)})
-        assert store.get_record("a:1") is not None
 
 
 class TestCorruptionTolerance:
@@ -69,7 +61,7 @@ class TestCorruptionTolerance:
         store = StateStore(path)
         records = store.get_all_records()
         assert set(records) == {"good:1"}
-        assert store.get_record("bad:1") is None
+        assert store.get_all_records().get("bad:1") is None
 
     def test_non_dict_record_is_skipped(self, tmp_path):
         path = tmp_path / "state.json"
@@ -108,8 +100,8 @@ class TestAtomicWrites:
     def test_overwrite_keeps_consistent_state(self, tmp_path):
         path = tmp_path / "state.json"
         store = StateStore(path)
-        store.upsert(make_sync_record("a:1", DIGEST_A))
-        store.upsert(make_sync_record("b:1", DIGEST_A))
+        upsert(store, make_sync_record("a:1", DIGEST_A))
+        upsert(store, make_sync_record("b:1", DIGEST_A))
         assert set(store.get_all_records()) == {"a:1", "b:1"}
 
 
@@ -129,7 +121,7 @@ class TestSchemaMigration:
         }
         write_raw_state(path, {"schema_version": 1, "sync_records": {"m:1": legacy}})
 
-        record = StateStore(path).get_record("m:1")
+        record = StateStore(path).get_all_records().get("m:1")
 
         assert record is not None
         assert len(record.artifacts) == 1
@@ -138,7 +130,7 @@ class TestSchemaMigration:
 
     def test_writes_schema_version_two(self, tmp_path):
         path = tmp_path / "state.json"
-        StateStore(path).upsert(make_sync_record("m:1", DIGEST_A))
+        upsert(StateStore(path), make_sync_record("m:1", DIGEST_A))
 
         payload = json.loads(path.read_text(encoding="utf-8"))
 
@@ -150,7 +142,7 @@ class TestRecordSchema:
     def test_record_serializes_link_mode(self, tmp_path):
         path = tmp_path / "state.json"
         store = StateStore(path)
-        store.upsert(make_sync_record("m:1", DIGEST_A))
+        upsert(store, make_sync_record("m:1", DIGEST_A))
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert payload["sync_records"]["m:1"]["link_mode"] == "hard-link"
 
@@ -165,23 +157,23 @@ class TestStateDurability:
         # every record disappear ("Starting fresh") and re-import everything.
         path = tmp_path / "state.json"
         record = make_sync_record("llama3:1b", DIGEST_A)
-        StateStore(path).upsert(record)
+        upsert(StateStore(path), record)
         raw = path.read_bytes()
         assert not raw.startswith(b"\xef\xbb\xbf")
         path.write_bytes(b"\xef\xbb\xbf" + raw)
 
-        restored = StateStore(path).get_record("llama3:1b")
+        restored = StateStore(path).get_all_records().get("llama3:1b")
 
         assert restored is not None
         assert restored.canonical_name == "llama3:1b"
-        assert restored.digest == DIGEST_A
+        assert restored.primary_artifact.digest == DIGEST_A
 
     def test_save_leaves_no_temp_files_behind(self, tmp_path):
         path = tmp_path / "state.json"
         store = StateStore(path)
 
-        store.upsert(make_sync_record("llama3:1b", DIGEST_A))
-        store.upsert(make_sync_record("llama3:2b", DIGEST_A))
+        upsert(store, make_sync_record("llama3:1b", DIGEST_A))
+        upsert(store, make_sync_record("llama3:2b", DIGEST_A))
 
         assert [item.name for item in path.parent.iterdir()] == [path.name]
         assert len(store.get_all_records()) == 2

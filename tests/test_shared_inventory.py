@@ -57,7 +57,7 @@ def add_plain(config, name: str, index: int) -> None:
 
 
 def scan(config):
-    return OllamaAdapter(config).scan_models()
+    return OllamaAdapter(config).scan_report().models
 
 
 def _snapshot(root: Path) -> dict[str, tuple[int, int, int]]:
@@ -96,7 +96,7 @@ class LibraryLMStudio(FakeLMStudio):
         self.ls_calls += 1
         self._clock += 1
         if self.fail:
-            raise LMStudioError("inventory unavailable", ["lms"], 1, "boom")
+            raise LMStudioError("inventory unavailable")
         root = self.config.lmstudio_models_dir
         snapshot = _snapshot(root) if root.exists() else {}
         visible = []
@@ -109,12 +109,7 @@ class LibraryLMStudio(FakeLMStudio):
                 item.path.startswith(repo + "/") for repo in self.refused
             ) or any(f"/{name}--bundle-" in item.path for name in self.refused_names)
             visible.append(
-                LMStudioModel(
-                    model_key=item.model_key,
-                    path=item.path,
-                    vision=item.vision and not refused,
-                    model_type=item.model_type,
-                )
+                LMStudioModel(path=item.path, vision=item.vision and not refused)
             )
         inventory = tuple(visible)
         # Keep the tuple alive so its id is never reused by another one.
@@ -336,7 +331,7 @@ def test_refused_repull_keeps_previous_bundle(env):
     add_bundle(config, "vis0", 0)
     add_bundle(config, "vis1", 1)
     run(syncer, config)
-    previous = StateStore(config.state_file).get_record("vis0:1b")
+    previous = StateStore(config.state_file).get_all_records().get("vis0:1b")
     assert previous is not None
     add_bundle(config, "vis0", 0, generation=1)
     add_bundle(config, "vis1", 1, generation=1)
@@ -345,7 +340,7 @@ def test_refused_repull_keeps_previous_bundle(env):
     results = statuses(run(syncer, config))
 
     assert results == {"vis0": "error", "vis1": "synced"}
-    assert StateStore(config.state_file).get_record("vis0:1b") == previous
+    assert StateStore(config.state_file).get_all_records().get("vis0:1b") == previous
     assert all(
         artifact.imported_model_path is not None
         and artifact.imported_model_path.is_file()
@@ -387,7 +382,7 @@ def test_repair_forces_a_new_inventory(env):
     add_bundle(config, "vis0", 0)
     add_bundle(config, "vis1", 1)
     run(syncer, config)
-    record = StateStore(config.state_file).get_record("vis1:1b")
+    record = StateStore(config.state_file).get_all_records().get("vis1:1b")
     assert record is not None
     projector = record.artifacts[1].imported_model_path
     assert projector is not None
@@ -509,7 +504,7 @@ def test_file_change_mid_sync_is_checked_afresh(env, monkeypatch):
     add_bundle(config, "vis0", 0)
     add_bundle(config, "vis1", 1)
     run(syncer, config)
-    record = StateStore(config.state_file).get_record("vis1:1b")
+    record = StateStore(config.state_file).get_all_records().get("vis1:1b")
     assert record is not None
     projector = record.artifacts[1].imported_model_path
     assert projector is not None
@@ -549,7 +544,6 @@ def _world(base: Path, syncer_class):
         ollama_manifests_dir=models / "manifests",
         ollama_blobs_dir=models / "blobs",
         lmstudio_models_dir=base / "lmstudio" / "models",
-        state_dir=state,
         state_file=state / "state.json",
         import_staging_dir=state / "imports",
     )
@@ -560,7 +554,11 @@ def _world(base: Path, syncer_class):
 def _files(config) -> set[str]:
     """Every library and staging file, as seen from the world's directory."""
     base = config.ollama_models_dir.parent.parent
-    roots = (config.lmstudio_models_dir, config.state_dir, config.ollama_models_dir)
+    roots = (
+        config.lmstudio_models_dir,
+        config.state_file.parent,
+        config.ollama_models_dir,
+    )
     return {
         path.relative_to(base).as_posix()
         for root in roots
@@ -659,9 +657,9 @@ def test_matches_per_bundle_listing(tmp_path, monkeypatch):
                 lms.refused_names, lms.lag, lms.fail = refused, lag, fail
                 if lost_state:
                     config.state_file.unlink(missing_ok=True)
-                record = damaged and StateStore(config.state_file).get_record(
-                    f"{damaged}:1b"
-                )
+                record = damaged and StateStore(
+                    config.state_file
+                ).get_all_records().get(f"{damaged}:1b")
                 if record and len(record.artifacts) > 1:
                     path = record.artifacts[1].imported_model_path
                     if path is not None:
@@ -718,14 +716,14 @@ def test_unchanged_bundle_indexed_after_the_shared_wait(env):
     # Main would give vis1 a wait of its own and report it skipped. The shared
     # wait is over, so it is reported unconfirmed, and nothing is deleted.
     assert statuses(run(syncer, config)) == {"vis0": "error", "vis1": "error"}
-    record = StateStore(config.state_file).get_record("vis1:1b")
+    record = StateStore(config.state_file).get_all_records().get("vis1:1b")
     assert record is not None and not record.vision_confirmed
     assert _snapshot(config.lmstudio_models_dir) == files
 
     # The next sync re-verifies both, each with its own listing.
     lms.refused_names = set()
     assert statuses(run(syncer, config)) == {"vis0": "synced", "vis1": "synced"}
-    record = StateStore(config.state_file).get_record("vis1:1b")
+    record = StateStore(config.state_file).get_all_records().get("vis1:1b")
     assert record is not None and record.vision_confirmed
     assert _snapshot(config.lmstudio_models_dir) == files
 
@@ -822,7 +820,7 @@ def test_changed_file_of_a_pending_bundle_is_not_reported_synced(env, monkeypatc
 
     assert statuses(results) == {"vis0": "error", "vis1": "synced"}
     assert "changed before LM Studio confirmed" in results[0].message
-    record = StateStore(config.state_file).get_record("vis0:1b")
+    record = StateStore(config.state_file).get_all_records().get("vis0:1b")
     assert record is not None and not record.vision_confirmed
     # The next sync will not overwrite a file it did not create.
     results = run(syncer, config)
@@ -877,7 +875,10 @@ def test_copied_bundle_is_confirmed_before_the_next_copy(env, monkeypatch):
         monkeypatch,
         "vis1",
         lambda: seen.append(
-            StateStore(config.state_file).get_record("vis0:1b").vision_confirmed
+            StateStore(config.state_file)
+            .get_all_records()
+            .get("vis0:1b")
+            .vision_confirmed
         ),
     )
 

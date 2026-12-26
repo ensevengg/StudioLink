@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import DIGEST_A, write_blob, write_manifest
+from conftest import DIGEST_A, upsert, write_blob, write_manifest
 from test_import_lifecycle import destination
 
 from studiolink.models import LinkMode
@@ -47,7 +47,7 @@ def test_interrupted_atomic_state_write_preserves_old_json(tmp_path, monkeypatch
     from conftest import make_sync_record
 
     state = StateStore(tmp_path / "state.json")
-    state.upsert(make_sync_record("old:1"))
+    upsert(state, make_sync_record("old:1"))
     old = state.path.read_bytes()
 
     def failed_replace(*args, **kwargs):
@@ -56,10 +56,10 @@ def test_interrupted_atomic_state_write_preserves_old_json(tmp_path, monkeypatch
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", failed_replace)
         with pytest.raises(OSError):
-            state.upsert(make_sync_record("new:1"))
+            upsert(state, make_sync_record("new:1"))
     assert state.path.read_bytes() == old
     assert set(state.get_all_records()) == {"old:1"}
-    state.upsert(make_sync_record("new:1"))
+    upsert(state, make_sync_record("new:1"))
     assert set(state.get_all_records()) == {"old:1", "new:1"}
 
 
@@ -109,7 +109,6 @@ def test_real_cross_filesystem_import(make_config, fake_lmstudio, tmp_path, mode
     ) as second:
         config = make_config(
             lmstudio_models_dir=Path(second) / "models",
-            state_dir=Path(second) / "state",
             state_file=Path(second) / "state/state.json",
             import_staging_dir=Path(second) / "state/imports",
         )
@@ -117,7 +116,7 @@ def test_real_cross_filesystem_import(make_config, fake_lmstudio, tmp_path, mode
         service = StudioLinkService(config=config, lmstudio=fake_lmstudio)
         write_manifest(config)
         blob = write_blob(config, DIGEST_A)
-        assert blob.stat().st_dev != config.state_dir.parent.stat().st_dev
+        assert blob.stat().st_dev != config.state_file.parent.parent.stat().st_dev
         result = service.sync(sync_all=True, link_mode=mode)[0]
         if mode is LinkMode.HARD_LINK:
             assert result.status == "error"

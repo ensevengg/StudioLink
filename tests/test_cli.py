@@ -156,8 +156,10 @@ class TestSyncCommand:
         assert "provide at least one model name" in err(capsys)
 
     def test_link_mode_conflict_rejected(self, fake_service, capsys):
-        assert cli.main(["sync", "llama3", "--copy", "--hard-link"]) == 2
-        assert "choose only one" in err(capsys)
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["sync", "llama3", "--copy", "--hard-link"])
+        assert exc.value.code == 2
+        assert "not allowed with argument --copy" in err(capsys)
 
     def test_sync_passes_arguments_through(self, fake_service):
         assert cli.main(["sync", "llama3:1b", "--dry-run", "--copy"]) == 0
@@ -214,7 +216,7 @@ class TestJsonOutput:
         payload = json.loads(out(capsys))
         assert payload[0]["canonical_name"] == "llama3:1b"
         assert payload[0]["readiness"] == "ready"
-        assert payload[0]["artifacts"] == []
+        assert [a["role"] for a in payload[0]["artifacts"]] == ["model"]
 
     def test_status_json(self, fake_service, capsys):
         assert cli.main(["status", "--json"]) == 0

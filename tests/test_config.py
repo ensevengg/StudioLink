@@ -23,7 +23,7 @@ class TestEnvOverrides:
         custom = tmp_path / "state"
         monkeypatch.setenv("STUDIOLINK_STATE_DIR", str(custom))
         config = StudioLinkConfig.from_env()
-        assert config.state_dir == custom
+        assert config.state_file.parent == custom
         assert config.state_file == custom / "state.json"
         assert config.import_staging_dir == custom / "imports"
 
@@ -147,7 +147,7 @@ class TestPlatformDefaults:
 
         assert config.ollama_models_dir == tmp_path / "official"
         assert config.lmstudio_models_dir == tmp_path / ".lmstudio" / "models"
-        assert config.state_dir == tmp_path / ".studiolink"
+        assert config.state_file.parent == tmp_path / ".studiolink"
 
     def test_macos_default_models_dir(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "platform", "darwin")

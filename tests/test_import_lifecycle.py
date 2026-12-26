@@ -138,9 +138,12 @@ def test_direct_tags_sharing_a_target_can_change_to_copy(library):
         result.message for result in results
     ]
     records = list(service.state.get_all_records().values())
-    assert records[0].imported_model_path == records[1].imported_model_path
+    assert (
+        records[0].primary_artifact.imported_model_path
+        == records[1].primary_artifact.imported_model_path
+    )
     assert all(entry.synced for entry in service.status())
-    target = records[0].imported_model_path
+    target = records[0].primary_artifact.imported_model_path
     assert target.read_bytes() == blob.read_bytes()
     assert not target.samefile(blob)
 

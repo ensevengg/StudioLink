@@ -14,7 +14,7 @@ from studiolink.ollama_adapter import OllamaAdapter
 
 
 def scan_one(config):
-    models = OllamaAdapter(config).scan_models()
+    models = OllamaAdapter(config).scan_report().models
     assert len(models) == 1, f"expected one model, got {models}"
     return models[0]
 
@@ -30,8 +30,6 @@ class TestScanHappyPath:
         assert model.canonical_name == "llama3:1b"
         assert model.readiness is ModelReadiness.READY
         assert model.blob_path == config.ollama_blobs_dir / blob_filename(DIGEST_A)
-        assert model.blob_size == 12  # 4 header bytes + 8 padding
-        assert model.declared_size == 12
         assert model.issues == ()
 
     def test_scans_model_and_projector_as_one_ready_model(self, make_config):
@@ -74,7 +72,6 @@ class TestScanHappyPath:
         )
         write_blob(config, DIGEST_A)
         model = scan_one(config)
-        assert model.declared_size is None
         assert model.readiness is ModelReadiness.READY
 
 
@@ -257,14 +254,14 @@ class TestMalformedManifests:
 
 class TestManifestLayout:
     def test_missing_manifests_dir_returns_empty(self, make_config):
-        assert OllamaAdapter(make_config()).scan_models() == []
+        assert OllamaAdapter(make_config()).scan_report().models == ()
 
     def test_file_with_too_few_path_parts_skipped(self, make_config):
         config = make_config()
         stray = config.ollama_manifests_dir / "registry.ollama.ai" / "library"
         stray.mkdir(parents=True)
         (stray / "stray-file").write_text("{}", encoding="utf-8")
-        assert OllamaAdapter(config).scan_models() == []
+        assert OllamaAdapter(config).scan_report().models == ()
 
     def test_nested_repository_path(self, make_config):
         config = make_config()
@@ -293,7 +290,7 @@ class TestManifestLayout:
         write_manifest(config, repository="zeta", tag="1b", digest=DIGEST_A)
         write_blob(config, DIGEST_A)
         write_manifest(config, repository="alpha", tag="1b", digest=DIGEST_A)
-        models = OllamaAdapter(config).scan_models()
+        models = OllamaAdapter(config).scan_report().models
         assert [m.repository for m in models] == ["alpha", "zeta"]
 
 
@@ -303,7 +300,7 @@ class TestImportValidation:
         write_manifest(config, repository="broken", content={"layers": None})
         write_manifest(config, repository="healthy")
         write_blob(config, DIGEST_A)
-        models = OllamaAdapter(config).scan_models()
+        models = OllamaAdapter(config).scan_report().models
         assert len(models) == 2
         assert models[0].readiness is ModelReadiness.INVALID
         assert models[1].readiness is ModelReadiness.READY

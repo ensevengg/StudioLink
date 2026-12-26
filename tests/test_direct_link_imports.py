@@ -155,13 +155,8 @@ def test_dry_run_never_verifies_a_mode(setup):
     service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK, dry_run=True)
     adapter = service.lmstudio
     assert isinstance(adapter, LMStudioAdapter)
-    alias = config.import_staging_dir / "x.gguf"
-    for _ in range(2):
-        adapter.import_model(
-            str(alias), user_repo="ollama/x", link_mode=LinkMode.HARD_LINK, dry_run=True
-        )
     assert not adapter._verified_link_modes
-    assert len(imports) == 2
+    assert not imports
 
 
 @pytest.mark.parametrize("mode", LINK_MODES)
@@ -455,7 +450,6 @@ def test_sync_killed_during_direct_link_is_recovered(setup, mode, tmp_path):
         "ollama_manifests_dir",
         "ollama_blobs_dir",
         "lmstudio_models_dir",
-        "state_dir",
         "state_file",
         "import_staging_dir",
     ]

@@ -6,6 +6,7 @@ import pytest
 from conftest import (
     DIGEST_A,
     make_sync_record,
+    upsert,
     write_blob,
     write_manifest,
 )
@@ -161,15 +162,16 @@ class TestPrune:
         service = build_service(config, fake_lmstudio)
         write_manifest(config, digest=DIGEST_A)
         blob = write_blob(config, DIGEST_A)
-        model = OllamaAdapter(config).scan_models()[0]
+        model = OllamaAdapter(config).scan_report().models[0]
         config.import_staging_dir.mkdir(parents=True)
         alias = config.import_staging_dir / model.import_filename
         os.link(blob, alias)
-        StateStore(config.state_file).upsert(
+        upsert(
+            StateStore(config.state_file),
             replace_primary(
                 make_sync_record(model.canonical_name, DIGEST_A),
                 import_alias_path=alias,
-            )
+            ),
         )
         blob.unlink()
 
@@ -185,7 +187,7 @@ class TestPrune:
         service = build_service(config, fake_lmstudio)
         manifest = write_manifest(config, digest=DIGEST_A)
         blob = write_blob(config, DIGEST_A)
-        model = OllamaAdapter(config).scan_models()[0]
+        model = OllamaAdapter(config).scan_report().models[0]
 
         config.import_staging_dir.mkdir(parents=True)
         alias = config.import_staging_dir / model.import_filename
@@ -197,7 +199,7 @@ class TestPrune:
             ),
             link_mode=LinkMode.SYMBOLIC_LINK,
         )
-        StateStore(config.state_file).upsert(record)
+        upsert(StateStore(config.state_file), record)
         manifest.unlink()
         blob.unlink()
 
@@ -211,7 +213,7 @@ class TestPrune:
         service = build_service(config, fake_lmstudio)
         write_manifest(config, digest=DIGEST_A)
         blob = write_blob(config, DIGEST_A)
-        model = OllamaAdapter(config).scan_models()[0]
+        model = OllamaAdapter(config).scan_report().models[0]
 
         config.import_staging_dir.mkdir(parents=True)
         os.link(blob, config.import_staging_dir / model.import_filename)
@@ -277,7 +279,7 @@ class TestPrune:
         service = build_service(config, fake_lmstudio)
         write_manifest(config, digest=DIGEST_A)
         write_blob(config, DIGEST_A)
-        model = OllamaAdapter(config).scan_models()[0]
+        model = OllamaAdapter(config).scan_report().models[0]
 
         config.import_staging_dir.mkdir(parents=True)
         stale = config.import_staging_dir / model.import_filename
@@ -312,8 +314,8 @@ class TestPrune:
         write_blob(config, DIGEST_A)
 
         store = StateStore(config.state_file)
-        store.upsert(make_sync_record("llama3:1b", DIGEST_A))
-        store.upsert(make_sync_record("removed:model", DIGEST_A))
+        upsert(store, make_sync_record("llama3:1b", DIGEST_A))
+        upsert(store, make_sync_record("removed:model", DIGEST_A))
 
         report = service.prune()
 
@@ -329,7 +331,7 @@ class TestPrune:
         config = make_config()
         service = build_service(config, fake_lmstudio)
         store = StateStore(config.state_file)
-        store.upsert(make_sync_record("llama3:1b", DIGEST_A))
+        upsert(store, make_sync_record("llama3:1b", DIGEST_A))
         config.import_staging_dir.mkdir(parents=True)
         alias = config.import_staging_dir / "llama3-1b-old.gguf"
         alias.write_bytes(b"GGUFxxxx")
@@ -348,7 +350,7 @@ class TestPrune:
         config.ollama_blobs_dir.mkdir(parents=True)
         service = build_service(config, fake_lmstudio)
         store = StateStore(config.state_file)
-        store.upsert(make_sync_record("removed:model", DIGEST_A))
+        upsert(store, make_sync_record("removed:model", DIGEST_A))
 
         report = service.prune()
 
@@ -362,7 +364,7 @@ class TestPrune:
         service = build_service(config, fake_lmstudio)
         write_manifest(config, repository="llama3", tag="1b", digest=DIGEST_A)
         blob = write_blob(config, DIGEST_A)
-        model = OllamaAdapter(config).scan_models()[0]
+        model = OllamaAdapter(config).scan_report().models[0]
 
         config.import_staging_dir.mkdir(parents=True)
         alias = config.import_staging_dir / model.import_filename
@@ -419,11 +421,11 @@ class TestStatusAndSelection:
         target = (
             config.lmstudio_models_dir
             / record.user_repo
-            / record.import_alias_path.name
+            / record.primary_artifact.import_alias_path.name
         )
         target.parent.mkdir(parents=True)
         os.link(blob, target)
-        StateStore(config.state_file).upsert(record)
+        upsert(StateStore(config.state_file), record)
 
         entries = service.status()
 
@@ -477,11 +479,12 @@ class TestStatusAndSelection:
         write_manifest(config, digest=DIGEST_A)
         write_blob(config, DIGEST_A)
         missing_target = config.lmstudio_models_dir / "ollama" / "llama3" / "gone.gguf"
-        StateStore(config.state_file).upsert(
+        upsert(
+            StateStore(config.state_file),
             replace_primary(
                 make_sync_record("llama3:1b", DIGEST_A),
                 imported_model_path=missing_target,
-            )
+            ),
         )
 
         entries = service.status()
@@ -505,7 +508,7 @@ class TestStatusAndSelection:
         service = build_service(config, fake_lmstudio)
         write_manifest(config, repository="llama3", tag="1b", digest=DIGEST_A)
         write_manifest(config, repository="llama3", tag="70b", digest=DIGEST_A)
-        models = OllamaAdapter(config).scan_models()
+        models = OllamaAdapter(config).scan_report().models
 
         selected = service._select_models(models, ["llama3"])
 
@@ -533,7 +536,7 @@ class TestStatusInventoryDegradation:
         )
         write_blob(config, DIGEST_A)
         write_blob(config, projector_digest)
-        model = OllamaAdapter(config).scan_models()[0]
+        model = OllamaAdapter(config).scan_report().models[0]
         result = service.sync(model_names=[model.canonical_name])[0]
         assert result.status == "synced"
         return model
@@ -549,7 +552,7 @@ class TestStatusInventoryDegradation:
         self.make_synced_vision_model(config, service)
 
         def broken_inventory():
-            raise LMStudioError("lms is broken", ["lms"], 1, "boom")
+            raise LMStudioError("lms is broken")
 
         monkeypatch.setattr(fake_lmstudio, "list_models", broken_inventory)
 
@@ -595,7 +598,7 @@ class TestPruneSweepsCopyStaging:
         service = build_service(config, fake_lmstudio)
         write_manifest(config, digest=DIGEST_A)
         blob = write_blob(config, DIGEST_A)
-        model = OllamaAdapter(config).scan_models()[0]
+        model = OllamaAdapter(config).scan_report().models[0]
         copy_staging = config.ollama_models_dir / ".studiolink-imports"
         copy_staging.mkdir(parents=True)
         leftover = copy_staging / "crashed-leftover.gguf"

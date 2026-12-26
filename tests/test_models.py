@@ -3,12 +3,12 @@ from dataclasses import replace
 
 from conftest import DIGEST_A, DIGEST_B, make_ollama_model, make_sync_record
 
+from studiolink.files import is_synced
 from studiolink.models import (
     LinkMode,
     ModelReadiness,
     PruneReport,
     PruneResult,
-    is_synced,
 )
 
 
@@ -81,20 +81,14 @@ class TestImportRepository:
             media_type="application/vnd.ollama.image.projector",
             digest=DIGEST_B,
             blob_path=Path("projector"),
-            declared_size=1,
-            blob_size=1,
             gguf_valid=True,
-            manifest_index=1,
         )
         primary = OllamaArtifact(
             role=ArtifactRole.MODEL,
             media_type="application/vnd.ollama.image.model",
             digest=DIGEST_A,
             blob_path=Path("model"),
-            declared_size=1,
-            blob_size=1,
             gguf_valid=True,
-            manifest_index=0,
         )
         model = replace(model, artifacts=(primary, projector))
 
@@ -130,8 +124,8 @@ class TestReadiness:
 
 
 class TestIsSynced:
-    def test_no_record(self):
-        assert is_synced(make_ollama_model(), None) is False
+    def test_no_record(self, tmp_path):
+        assert is_synced(make_ollama_model(), None, tmp_path) is False
 
     def test_matching_digest_and_live_destination(self, tmp_path):
         blob = tmp_path / "blob"
@@ -144,11 +138,12 @@ class TestIsSynced:
             record,
             artifacts=(replace(record.primary_artifact, imported_model_path=target),),
         )
-        assert is_synced(model, record) is True
+        assert is_synced(model, record, tmp_path) is True
 
-    def test_digest_mismatch_triggers_resync(self):
+    def test_digest_mismatch_triggers_resync(self, tmp_path):
         model = make_ollama_model("llama3:1b", DIGEST_B)
-        assert is_synced(model, make_sync_record("llama3:1b", DIGEST_A)) is False
+        record = make_sync_record("llama3:1b", DIGEST_A)
+        assert is_synced(model, record, tmp_path) is False
 
 
 class TestSyncRecordRoundtrip:

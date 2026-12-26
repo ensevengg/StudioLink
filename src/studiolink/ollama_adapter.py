@@ -88,9 +88,6 @@ class OllamaAdapter:
     def __init__(self, config: StudioLinkConfig) -> None:
         self.config = config
 
-    def scan_models(self) -> list[OllamaModel]:
-        return list(self.scan_report().models)
-
     def scan_report(self) -> OllamaScanReport:
         roots = (
             (V2_LAYOUT, self.config.ollama_manifests_v2_path),
@@ -189,10 +186,7 @@ class OllamaAdapter:
 
     @staticmethod
     def _entry_for_path(root: Path, path: Path, layout: str) -> _ManifestEntry | None:
-        try:
-            parts = path.relative_to(root).parts
-        except ValueError:
-            return None
+        parts = path.relative_to(root).parts
         if layout == V2_LAYOUT:
             # manifests-v2/<host>/<namespace>/<model>/<tag>, with ":" in the
             # host percent-encoded so ports survive on every filesystem.
@@ -314,18 +308,6 @@ class OllamaAdapter:
     def _parse_manifest(self, entry: _ManifestEntry) -> OllamaModel:
         manifest_path = entry.path
         logger.debug("Parsing manifest: %s", manifest_path)
-        registry = entry.registry
-        namespace = entry.namespace
-        repository = entry.repository
-        tag = entry.tag
-        logger.debug(
-            "Manifest parsed: registry=%s, namespace=%s, repository=%s, tag=%s",
-            registry,
-            namespace,
-            repository,
-            tag,
-        )
-
         issues: list[str] = []
         # Selection issues explain the whole model; skip layer diagnostics.
         layer_issues = True
@@ -340,7 +322,6 @@ class OllamaAdapter:
             raise
         except ValueError as exc:
             # json.JSONDecodeError is a ValueError, as is a digest mismatch.
-            logger.debug("Invalid manifest in %s: %s", manifest_path, exc)
             issues.append(
                 f"invalid manifest JSON: {exc}"
                 if isinstance(exc, json.JSONDecodeError)
@@ -348,7 +329,6 @@ class OllamaAdapter:
             )
             manifest = {}
         if not isinstance(manifest, dict):
-            logger.debug("Manifest is not a JSON object: %s", manifest_path)
             issues.append("manifest is not a JSON object")
             manifest = {}
         if manifest.get("mediaType") == MANIFEST_LIST_MEDIA_TYPE:
@@ -372,22 +352,22 @@ class OllamaAdapter:
             issues.append("manifest layers must be a list")
             layers = []
 
-        artifact_layers: list[tuple[int, dict[str, object], ArtifactRole]] = []
+        artifact_layers: list[tuple[dict[str, object], ArtifactRole]] = []
         unsupported_roles: set[str] = set()
-        for index, layer in enumerate(layers):
+        for layer in layers:
             if not isinstance(layer, dict):
                 continue
             media_type = layer.get("mediaType")
             if media_type == MODEL_MEDIA_TYPE:
-                artifact_layers.append((index, layer, ArtifactRole.MODEL))
+                artifact_layers.append((layer, ArtifactRole.MODEL))
             elif media_type == PROJECTOR_MEDIA_TYPE:
-                artifact_layers.append((index, layer, ArtifactRole.PROJECTOR))
+                artifact_layers.append((layer, ArtifactRole.PROJECTOR))
             elif isinstance(media_type, str) and media_type in UNSUPPORTED_MEDIA_TYPES:
                 unsupported_roles.add(UNSUPPORTED_MEDIA_TYPES[media_type])
 
-        model_count = sum(role is ArtifactRole.MODEL for _, _, role in artifact_layers)
+        model_count = sum(role is ArtifactRole.MODEL for _, role in artifact_layers)
         projector_count = sum(
-            role is ArtifactRole.PROJECTOR for _, _, role in artifact_layers
+            role is ArtifactRole.PROJECTOR for _, role in artifact_layers
         )
         if layer_issues:
             if model_count == 0:
@@ -402,10 +382,9 @@ class OllamaAdapter:
         # Import order is semantic: partial sync records must always contain
         # the model artifact, so normalize model layers before projectors
         # regardless of the order the manifest lists them in.
-        artifact_layers.sort(key=lambda entry: entry[2] is not ArtifactRole.MODEL)
+        artifact_layers.sort(key=lambda entry: entry[1] is not ArtifactRole.MODEL)
         artifacts = tuple(
-            self._parse_artifact(layer, role, index)
-            for index, layer, role in artifact_layers
+            self._parse_artifact(layer, role) for layer, role in artifact_layers
         )
         for artifact in artifacts:
             issues.extend(artifact.issues)
@@ -414,11 +393,11 @@ class OllamaAdapter:
             None,
         )
 
-        canonical_name = self._canonical_name(registry, namespace, repository, tag)
-        fully_qualified_name = f"{registry}/{namespace}/{repository}:{tag}"
+        registry, namespace = entry.registry, entry.namespace
+        repository, tag = entry.repository, entry.tag
         return OllamaModel(
-            canonical_name=canonical_name,
-            fully_qualified_name=fully_qualified_name,
+            canonical_name=self._canonical_name(registry, namespace, repository, tag),
+            fully_qualified_name=f"{registry}/{namespace}/{repository}:{tag}",
             registry=registry,
             namespace=namespace,
             repository=repository,
@@ -426,8 +405,6 @@ class OllamaAdapter:
             manifest_path=manifest_path,
             model_digest=primary.digest if primary else None,
             blob_path=primary.blob_path if primary else None,
-            declared_size=primary.declared_size if primary else None,
-            blob_size=primary.blob_size if primary else None,
             gguf_valid=(
                 layer_issues
                 and bool(artifacts)
@@ -441,7 +418,7 @@ class OllamaAdapter:
         )
 
     def _parse_artifact(
-        self, layer: dict[str, object], role: ArtifactRole, manifest_index: int
+        self, layer: dict[str, object], role: ArtifactRole
     ) -> OllamaArtifact:
         label = role.value
         digest = str(layer.get("digest", "")).strip() or None
@@ -481,10 +458,7 @@ class OllamaAdapter:
             media_type=str(layer.get("mediaType", "")),
             digest=digest,
             blob_path=blob_path,
-            declared_size=declared_size,
-            blob_size=blob_size,
             gguf_valid=gguf_valid,
-            manifest_index=manifest_index,
             issues=tuple(issues),
         )
 
@@ -494,7 +468,7 @@ class OllamaAdapter:
             return None
         try:
             return int(value)
-        except (TypeError, ValueError, OverflowError):
+        except (ValueError, OverflowError):
             return None
 
     @staticmethod

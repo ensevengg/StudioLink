@@ -166,7 +166,7 @@ def test_rejected_replacement_bundle_keeps_previous_bundle(make_syncer, monkeypa
     first = syncer.sync(scan_models(config), **sync_kwargs())[0]
     assert first.status == "synced"
     store = StateStore(config.state_file)
-    previous = store.get_record("llava:1b")
+    previous = store.get_all_records().get("llava:1b")
     old_targets = [
         artifact_destination(previous, artifact, config.lmstudio_models_dir)
         for artifact in previous.artifacts
@@ -179,7 +179,7 @@ def test_rejected_replacement_bundle_keeps_previous_bundle(make_syncer, monkeypa
 
     assert result.status == "error"
     assert "vision-capable" in result.message
-    assert store.get_record("llava:1b") == previous
+    assert store.get_all_records().get("llava:1b") == previous
     assert all(target.is_file() for target in old_targets)
 
 

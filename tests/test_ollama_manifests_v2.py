@@ -18,6 +18,7 @@ from conftest import (
     DIGEST_B,
     MODEL_MEDIA_TYPE,
     make_sync_record,
+    upsert,
     write_blob,
     write_manifest,
 )
@@ -350,7 +351,7 @@ class TestV2Lifecycle:
         write_blob(config, DIGEST_A)
         write_v2(config, gguf_manifest(DIGEST_A))
         store = StateStore(config.state_file)
-        store.upsert(make_sync_record("llama3:1b", DIGEST_A))
+        upsert(store, make_sync_record("llama3:1b", DIGEST_A))
         service = StudioLinkService(
             config=config, ollama=OllamaAdapter(config), lmstudio=fake_lmstudio
         )

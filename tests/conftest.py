@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -24,6 +23,7 @@ from studiolink.models import (  # noqa: E402
     ImportResult,
     LinkMode,
     LMStudioModel,
+    OllamaArtifact,
     OllamaModel,
     SyncedArtifact,
     SyncRecord,
@@ -108,7 +108,6 @@ def make_config(tmp_path):
             ollama_manifests_dir=models_dir / "manifests",
             ollama_blobs_dir=models_dir / "blobs",
             lmstudio_models_dir=tmp_path / "lmstudio" / "models",
-            state_dir=state_dir,
             state_file=state_dir / "state.json",
             import_staging_dir=state_dir / "imports",
         )
@@ -116,6 +115,10 @@ def make_config(tmp_path):
         return StudioLinkConfig(**values)
 
     return _make
+
+
+def upsert(store, record) -> None:
+    store.save({**store.get_all_records(), record.canonical_name: record})
 
 
 def blob_filename(digest: str) -> str:
@@ -171,6 +174,19 @@ def make_ollama_model(
     blob_path: Path | None = Path("blob"),
 ) -> OllamaModel:
     repo, _, tg = canonical_name.rpartition(":")
+    # Like a scanned manifest, a model with a blob has one model artifact.
+    artifacts = ()
+    if digest is not None and blob_path is not None:
+        artifacts = (
+            OllamaArtifact(
+                role=ArtifactRole.MODEL,
+                media_type=MODEL_MEDIA_TYPE,
+                digest=digest,
+                blob_path=blob_path,
+                gguf_valid=gguf_valid,
+                issues=tuple(issues),
+            ),
+        )
     return OllamaModel(
         canonical_name=canonical_name,
         fully_qualified_name=f"{registry}/{namespace}/{repo or repository}:{tg}",
@@ -181,10 +197,9 @@ def make_ollama_model(
         manifest_path=Path("manifest"),
         model_digest=digest,
         blob_path=blob_path,
-        declared_size=1,
-        blob_size=1,
         gguf_valid=gguf_valid,
         issues=tuple(issues),
+        artifacts=artifacts,
     )
 
 
@@ -213,7 +228,6 @@ class FakeLMStudio:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.fail_for: set[str] = set()
-        self.timeout_for: set[str] = set()
         self.config: StudioLinkConfig | None = None
         self.models_dir: Path | None = None
         self.inventory_override: tuple[LMStudioModel, ...] | None = None
@@ -242,10 +256,8 @@ class FakeLMStudio:
             relative = path.relative_to(root)
             inventory.append(
                 LMStudioModel(
-                    model_key=path.stem,
                     path=relative.as_posix(),
                     vision=any(path.parent.glob("mmproj-*.gguf")),
-                    model_type="llm",
                 )
             )
         return tuple(inventory)
@@ -256,28 +268,15 @@ class FakeLMStudio:
         *,
         user_repo: str,
         link_mode: LinkMode,
-        dry_run: bool = False,
         filename: str | None = None,
     ) -> ImportResult:
         self.calls.append(
-            {
-                "source_path": source_path,
-                "user_repo": user_repo,
-                "link_mode": link_mode,
-                "dry_run": dry_run,
-            }
+            {"source_path": source_path, "user_repo": user_repo, "link_mode": link_mode}
         )
         if source_path in self.fail_for:
-            raise LMStudioError(
-                f"LM Studio import failed for {source_path}: boom",
-                ["lms"],
-                1,
-                "boom",
-            )
-        if source_path in self.timeout_for:
-            raise subprocess.TimeoutExpired(cmd=["lms"], timeout=3600)
+            raise LMStudioError(f"LM Studio import failed for {source_path}: boom")
         root = self._root()
-        if root is not None and not dry_run:
+        if root is not None:
             target = root / user_repo / (filename or Path(source_path).name)
             target.parent.mkdir(parents=True, exist_ok=True)
             if link_mode is LinkMode.HARD_LINK:
@@ -287,11 +286,7 @@ class FakeLMStudio:
             else:
                 shutil.copyfile(source_path, target)
         return ImportResult(
-            command=("lms", "import", source_path),
-            stdout="",
-            stderr="",
-            return_code=0,
-            dry_run=dry_run,
+            command=("lms", "import", source_path), stdout="imported successfully"
         )
 
 
