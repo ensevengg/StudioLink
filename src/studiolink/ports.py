@@ -33,4 +33,5 @@ class LMStudioPort(Protocol):
         user_repo: str,
         link_mode: LinkMode,
         dry_run: bool = False,
+        filename: str | None = None,
     ) -> ImportResult: ...

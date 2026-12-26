@@ -115,7 +115,7 @@ sdl -v sync --all
 - `--symbolic-link` - Use symbolic links
 
 Without a mode flag, sync probes the machine and uses hard links if they work, otherwise symbolic links, otherwise copies, and prints which mode it picked. Models that are already synced keep the mode they were imported with.
-- `--direct` - Import a single-artifact Ollama blob directly without a human-readable alias; model-plus-projector bundles require aliases
+- `--direct` - Import a single-artifact Ollama blob directly without a human-readable alias, as `sha256-<digest>.gguf`; model-plus-projector bundles require aliases
 
 ### `sdl status`
 Show discovered models and their sync state.
