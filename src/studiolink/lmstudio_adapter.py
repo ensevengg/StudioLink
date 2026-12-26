@@ -12,7 +12,7 @@ from studiolink.transactions import TRANSACTIONS, import_transaction, publish_im
 
 DEFAULT_TIMEOUT = 60
 # Importing with --copy moves multi-GB GGUF files; give it an hour instead of
-# the short timeout used for version/capability probes.
+# the short timeout used for probes and link imports, which move no data.
 IMPORT_TIMEOUT = 3600
 
 
@@ -28,8 +28,16 @@ class LMStudioError(Exception):
         self.stderr = stderr
 
 
+class LMStudioTimeoutError(LMStudioError):
+    """Raised when an LM Studio CLI command did not finish in time."""
+
+
 class LMStudioAdapter:
     def __init__(self, config: StudioLinkConfig) -> None:
+        # First timeout of each short-limit lms command ("ls", link "import").
+        # A hung lms would otherwise cost a full timeout per model or bundle.
+        # An adapter lives for one CLI run, so the next run tries again.
+        self._timed_out: dict[str, LMStudioTimeoutError] = {}
         self.config = config
         # Link modes for which a real ``lms import`` made exactly the link we
         # would make in our transaction directory, proving lms and StudioLink
@@ -74,7 +82,7 @@ class LMStudioAdapter:
     def list_models(self) -> tuple[LMStudioModel, ...]:
         command = [str(self.config.lms_exe), "ls", "--json"]
         try:
-            result = self._run(command, check=True)
+            result = self._run_unless_timed_out("ls", command)
         except subprocess.CalledProcessError as exc:
             raise LMStudioError(
                 f"Failed to list LM Studio models: {exc.stderr}",
@@ -188,7 +196,11 @@ class LMStudioAdapter:
                 command.append("--dry-run")
             entries = set(os.listdir(staged.parent))
             try:
-                result = self._run(command, check=True, timeout=IMPORT_TIMEOUT)
+                if link_mode is LinkMode.COPY:
+                    # Never short-circuited: each copy may be legitimately slow.
+                    result = self._run(command, check=True, timeout=IMPORT_TIMEOUT)
+                else:
+                    result = self._run_unless_timed_out("import", command)
             except subprocess.CalledProcessError as exc:
                 raise LMStudioError(
                     f"LM Studio import failed for {source_path}: {exc.stderr or exc.stdout}",
@@ -222,6 +234,27 @@ class LMStudioAdapter:
                 dry_run=dry_run,
             )
 
+    def _run_unless_timed_out(
+        self, name: str, command: list[str]
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a short-limit command, unless it already timed out on this adapter.
+
+        Only timeouts are remembered; a failed or missing lms is tried again.
+        """
+        earlier = self._timed_out.get(name)
+        if earlier is not None:
+            raise LMStudioError(
+                f"Skipped: lms {name} already timed out during this run and was "
+                f"not tried again. {earlier}",
+                command,
+                -1,
+                earlier.stderr,
+            )
+        try:
+            return self._run(command, check=True, timeout=DEFAULT_TIMEOUT)
+        except LMStudioTimeoutError as exc:
+            self._timed_out[name] = exc
+            raise
     def _lms_home_facts(self) -> tuple[str | None, ...]:
         """What ``lms`` reads to find its models folder, cheap to compare.
 
@@ -289,7 +322,7 @@ class LMStudioAdapter:
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise LMStudioError(
+            raise LMStudioTimeoutError(
                 f"LM Studio command timed out after {timeout}s: {' '.join(command)}",
                 command,
                 -1,

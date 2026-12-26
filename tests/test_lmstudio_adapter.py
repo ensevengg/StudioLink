@@ -61,7 +61,13 @@ def test_import_command_preserves_requested_mode(make_config, monkeypatch, mode)
     assert command[3:5] == ["--yes", "--user-repo"]
     assert command[5].startswith(".studiolink-transactions/import-")
     assert command[6:] == [mode.lms_flag, "--dry-run"]
-    assert options["timeout"] == adapter_module.IMPORT_TIMEOUT
+    # Only a copy moves data; a link import is as quick as a probe.
+    expected = (
+        adapter_module.IMPORT_TIMEOUT
+        if mode is LinkMode.COPY
+        else adapter_module.DEFAULT_TIMEOUT
+    )
+    assert options["timeout"] == expected
 
 
 def test_mismatched_directory_refused_before_import(make_config, monkeypatch, tmp_path):

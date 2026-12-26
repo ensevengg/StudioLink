@@ -1,7 +1,10 @@
 import json
 import logging
+import os
 import subprocess
 import sys
+import urllib.request
+from pathlib import Path
 
 import pytest
 from conftest import DIGEST_A, make_ollama_model
@@ -293,7 +296,7 @@ class TestUpgradeCommand:
         def broken_urlopen(url, timeout=10):
             raise OSError("no network")
 
-        monkeypatch.setattr(cli.urllib.request, "urlopen", broken_urlopen)
+        monkeypatch.setattr(urllib.request, "urlopen", broken_urlopen)
         assert cli.main(["upgrade"]) == 1
         assert "Could not check for updates" in err(capsys)
 
@@ -309,7 +312,7 @@ class TestUpgradeCommand:
                 return False
 
         monkeypatch.setattr(
-            cli.urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
+            urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
         )
         assert cli.main(["upgrade"]) == 0
         assert "Already on latest" in out(capsys)
@@ -332,7 +335,7 @@ class TestUpgradeCommand:
             return subprocess.CompletedProcess(command, 0, "", "")
 
         monkeypatch.setattr(
-            cli.urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
+            urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
         )
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
 
@@ -362,7 +365,7 @@ class TestUpgradeCommand:
             )
 
         monkeypatch.setattr(
-            cli.urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
+            urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
         )
         monkeypatch.setattr(cli.subprocess, "run", failing_run)
 
@@ -370,6 +373,70 @@ class TestUpgradeCommand:
         text = err(capsys)
         assert "externally-managed-environment" in text
         assert "virtualenv" in text
+
+
+class _FakePyPI:
+    def __init__(self, version):
+        self.version = version
+
+    def read(self):
+        return json.dumps({"info": {"version": self.version}}).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class TestCommandsWithoutService:
+    """help and upgrade must not build the service: its configuration probes
+    (such as `systemctl show`, up to 5 s) are wasted work for them."""
+
+    @pytest.fixture(autouse=True)
+    def no_service(self, monkeypatch):
+        def refuse(*args, **kwargs):
+            raise AssertionError("StudioLinkService must not be built")
+
+        monkeypatch.setattr(cli, "StudioLinkService", refuse)
+
+    def test_help_does_not_build_service(self, capsys):
+        assert cli.main(["help"]) == 0
+        assert "Available Commands" in out(capsys)
+
+    def test_upgrade_does_not_build_service(self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            urllib.request, "urlopen", lambda url, timeout=10: _FakePyPI("0.0.1")
+        )
+        assert cli.main(["upgrade"]) == 0
+        assert "Already on latest" in out(capsys)
+
+    def test_upgrade_errors_keep_cli_error_handling(self, monkeypatch, capsys):
+        def missing_pip(command, **kwargs):
+            raise OSError("cannot run pip")
+
+        monkeypatch.setattr(
+            urllib.request, "urlopen", lambda url, timeout=10: _FakePyPI("99.0.0")
+        )
+        monkeypatch.setattr(cli.subprocess, "run", missing_pip)
+        assert cli.main(["upgrade"]) == 1
+        assert "Error: cannot run pip" in err(capsys)
+
+
+def test_importing_cli_does_not_import_urllib_request():
+    # urllib.request costs ~10 ms of startup; only `sdl upgrade` needs it.
+    src = str(Path(cli.__file__).resolve().parent.parent)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([src, *filter(None, [env.get("PYTHONPATH")])])
+    code = "import sys, studiolink.cli; print('urllib.request' in sys.modules)"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert result.stdout.strip() == "False"
 
 
 def test_prune_failure_does_not_claim_space_was_freed(
