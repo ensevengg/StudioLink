@@ -317,8 +317,9 @@ def _same_link(staged: Path, source: Path, link_mode: LinkMode) -> bool:
         if link_mode is LinkMode.HARD_LINK:
             return not staged.is_symlink()
         # The text symlink_to(source) writes; Windows may report \\?\ forms.
-        return os.readlink(staged) == str(source) or (
-            os.name == "nt" and link_target(staged) == source
+        text = os.readlink(staged)
+        return text == str(source) or (
+            os.name == "nt" and os.path.isabs(text) and link_target(staged) == source
         )
     except OSError:
         return False

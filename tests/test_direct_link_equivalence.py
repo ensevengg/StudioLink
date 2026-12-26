@@ -8,7 +8,7 @@ import os
 import random
 import re
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 
 import pytest
 from conftest import write_blob, write_manifest
@@ -80,6 +80,14 @@ def place_foreign_files(config, service, indexes: set[int]) -> None:
             )
             foreign.parent.mkdir(parents=True, exist_ok=True)
             foreign.write_bytes(b"user file")
+
+
+def neutral(message: str, root: PurePath) -> str:
+    """A message without the run's own folder or random transaction names."""
+    # OSError quotes paths with repr, which doubles Windows backslashes.
+    for spelling in (repr(str(root))[1:-1], str(root)):
+        message = message.replace(spelling, "<root>")
+    return re.sub(r"import-\w+", "import-*", message)
 
 
 def run_plan(
@@ -161,10 +169,7 @@ def run_plan(
                 (
                     r.model.canonical_name,
                     r.status,
-                    # Transaction directories have random names.
-                    re.sub(r"import-\w+", "import-*", r.message).replace(
-                        str(root), "<root>"
-                    ),
+                    neutral(r.message, root),
                 )
                 for r in results
             ]
@@ -205,6 +210,14 @@ def run_plan(
     )
     outcome["transactions"] = sorted(p.name for p in transactions.glob("*/*"))
     return outcome, len(launches)
+
+
+def test_neutral_messages_hide_windows_paths():
+    root = PureWindowsPath(r"C:\Temp\lms")
+    error = OSError(errno.EPERM, "refused", str(root / "import-ab1" / "x.gguf"))
+    assert neutral(f"{root} {error}", root) == (
+        "<root> [Errno 1] refused: '<root>\\\\import-*\\\\x.gguf'"
+    )
 
 
 @pytest.mark.parametrize("seed", SEEDS)
