@@ -216,7 +216,7 @@ class LMStudioAdapter:
                     and link_mode is LinkMode.SYMBOLIC_LINK
                     and "EPERM" in (details or "")
                 ):
-                    details = SYMLINK_REFUSED
+                    details = f"{SYMLINK_REFUSED} ({(details or '').strip()})"
                 raise LMStudioError(
                     f"LM Studio import failed for {source_path}: {details}",
                     exc.cmd,

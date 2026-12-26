@@ -9,6 +9,7 @@ import pytest
 from conftest import DIGEST_A, DIGEST_B, write_blob, write_manifest
 
 from studiolink.files import explain, open_elsewhere
+from studiolink.models import ImportMode
 
 PROJECTOR = "sha256:" + "c" * 64
 
@@ -27,7 +28,7 @@ def held_open(monkeypatch):
             for module in ("syncer", "service"):
                 patch.setattr(
                     f"studiolink.{module}.open_elsewhere",
-                    lambda other: other.exists() and other.samefile(path),
+                    lambda other: other == path,
                 )
             yield
 
@@ -67,6 +68,39 @@ def test_sync_changes_nothing_while_the_old_import_is_in_use(library, held_open)
 
     assert service.sync(sync_all=True)[0].status == "synced"
     assert len(files(root)) == 1 and not old.exists()
+
+
+def test_an_open_file_that_stays_anyway_does_not_block_sync(library, held_open):
+    config, service, _, _, _ = library
+    write_manifest(config, tag="other")
+    service.sync(sync_all=True, import_mode=ImportMode.DIRECT)
+    (shared,) = files(config.lmstudio_models_dir)
+    write_blob(config, DIGEST_B)
+    write_manifest(config, digest=DIGEST_B)
+
+    # The other tag still uses this file, so the re-pull does not delete it.
+    with held_open(shared):
+        results = service.sync(sync_all=True, import_mode=ImportMode.DIRECT)
+
+    assert sorted(result.status for result in results) == ["skipped", "synced"]
+    assert shared in files(config.lmstudio_models_dir)
+
+
+def test_an_open_file_kept_for_a_users_link_does_not_block(library, held_open):
+    config, service, _, manifest, _ = library
+    service.sync(sync_all=True)
+    root = config.lmstudio_models_dir
+    (old,) = files(root)
+    (root / "mine").mkdir()
+    (root / "mine" / "model.gguf").symlink_to(old)
+    write_blob(config, DIGEST_B)
+    write_manifest(config, digest=DIGEST_B)
+
+    with held_open(old):
+        (result,) = service.sync(sync_all=True)
+
+    assert result.status == "synced"
+    assert old.exists()
 
 
 def test_prune_keeps_a_whole_bundle_while_one_file_is_in_use(library, held_open):

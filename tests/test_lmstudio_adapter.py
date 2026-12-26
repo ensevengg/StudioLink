@@ -172,7 +172,7 @@ def test_refused_symlink_from_lms_mentions_developer_mode(
     # Elsewhere EPERM has other causes, so lms's own words are kept.
     explained = os.name == "nt" and mode is LinkMode.SYMBOLIC_LINK
     assert ("Developer Mode" in str(caught.value)) == explained
-    assert ("EPERM" in str(caught.value)) != explained
+    assert "EPERM" in str(caught.value)
 
 
 def test_import_is_published_under_the_requested_name(make_config, monkeypatch):

@@ -336,8 +336,9 @@ class StudioLinkService:
                 and owns_destination(record, artifact, target)
                 for path in (target, artifact.import_alias_path)
                 if path not in protected_aliases
-                and (path == target or path.parent == staging_dir)
                 and open_elsewhere(path)
+                and (path == target or path.parent.resolve() == staging_dir.resolve())
+                and not references.protects(path, removed=seen)
             ]
             if busy:
                 # Keep the whole import: half a vision model is no use, and the

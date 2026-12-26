@@ -25,6 +25,7 @@ from studiolink.files import (
     owns_destination,
     remove_import,
     same_file,
+    symlink_references,
 )
 from studiolink.lmstudio_adapter import LMStudioError
 from studiolink.models import (
@@ -273,23 +274,25 @@ class Syncer:
         if existing is not None:
             # Its files are deleted once the new import works. Find out now if
             # that is impossible, while nothing has changed yet.
-            staging = self.config.import_staging_dir
-            keep = self._used_by_others(model.canonical_name, records)
-            for artifact in sources:
-                name = _import_name(model, artifact, import_mode)
-                keep.add(destination_path(root, model.import_user_repo, name))
-                keep.add(staging / name)
             aliases = {artifact.import_alias_path for artifact in existing.artifacts}
-            obsolete = self._targets(existing) | {
-                alias for alias in aliases if alias.parent == staging
+            busy = {
+                path
+                for path in self._targets(existing) | aliases
+                if open_elsewhere(path)
             }
-            for path in sorted(obsolete - keep):
-                if open_elsewhere(path):
-                    return SyncResult(
-                        model=model,
-                        status="error",
-                        message=f"The previous import was kept: {IN_USE.format(path)}",
-                    )
+            # Working out what stays costs time per model, so it is left for
+            # the rare case that a file is in use.
+            if busy and (
+                blocked := self._deleted_after_import(
+                    model, existing, records, import_mode, busy
+                )
+            ):
+                return SyncResult(
+                    model=model,
+                    status="error",
+                    message="The previous import was kept: "
+                    + IN_USE.format(min(blocked)),
+                )
 
         completed: list[SyncedArtifact] = []
         message = "imported successfully"
@@ -560,6 +563,33 @@ class Syncer:
             remove_import(existing, root, self.config.import_staging_dir, keep=keep)
         finally:
             self._forget_inventory()
+
+    def _deleted_after_import(
+        self,
+        model: OllamaModel,
+        existing: SyncRecord,
+        records: dict[str, SyncRecord],
+        import_mode: ImportMode,
+        paths: set[Path],
+    ) -> set[Path]:
+        """Which of ``paths`` replacing ``existing`` would have to delete."""
+        root = self.config.lmstudio_models_dir
+        staging = self.config.import_staging_dir
+        keep = self._used_by_others(model.canonical_name, records)
+        for artifact in model_artifacts(model):
+            name = _import_name(model, artifact, import_mode)
+            keep.add(destination_path(root, model.import_user_repo, name))
+            keep.add(staging / name)
+        targets = self._targets(existing)
+        references = symlink_references(root, strict=False)
+        return {
+            path
+            for path in paths - keep
+            # A --direct import's alias is Ollama's own blob, never deleted.
+            if (path in targets or path.parent.resolve() == staging.resolve())
+            and not references.errors
+            and not references.protects(path, removed=set())
+        }
 
     def _used_by_others(
         self, canonical_name: str, records: dict[str, SyncRecord]
