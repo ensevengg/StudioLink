@@ -3,6 +3,16 @@
 All notable changes to StudioLink are documented here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Hard-linked imports are no longer mistaken for someone else's file after
+  another Ollama model reuses the same weights (for example a custom model made
+  with `ollama create`). Ollama updates the file's modification time then, which
+  made `sdl sync` fail with "Refusing to remove a changed or unverified import"
+  after a re-pull and made `sdl prune` leave the old model behind.
+
 ## [0.3.0] - 2026-11-18
 
 ### ⚠️ Behavior changes — read before upgrading
