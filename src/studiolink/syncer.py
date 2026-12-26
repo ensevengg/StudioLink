@@ -13,15 +13,19 @@ from pathlib import Path
 
 from studiolink.config import StudioLinkConfig
 from studiolink.files import (
+    IN_USE,
     artifact_destination,
     clone_or_copy,
     destination_path,
+    explain,
     healthy_destination,
     identity,
     matches_identity,
+    open_elsewhere,
     owns_destination,
     remove_import,
     same_file,
+    symlink_references,
 )
 from studiolink.lmstudio_adapter import LMStudioError
 from studiolink.models import (
@@ -140,7 +144,7 @@ class Syncer:
                     defer=defer,
                 )
             except (OSError, RuntimeError, ValueError) as exc:
-                result = SyncResult(model=model, status="error", message=str(exc))
+                result = SyncResult(model=model, status="error", message=explain(exc))
             results.append(result)
             if (
                 result.record
@@ -267,6 +271,29 @@ class Syncer:
                 message=f"Would sync using {link_mode}: {targets}",
             )
 
+        if existing is not None:
+            # Its files are deleted once the new import works. Find out now if
+            # that is impossible, while nothing has changed yet.
+            aliases = {artifact.import_alias_path for artifact in existing.artifacts}
+            busy = {
+                path
+                for path in self._targets(existing) | aliases
+                if open_elsewhere(path)
+            }
+            # Working out what stays costs time per model, so it is left for
+            # the rare case that a file is in use.
+            if busy and (
+                blocked := self._deleted_after_import(
+                    model, existing, records, import_mode, busy
+                )
+            ):
+                return SyncResult(
+                    model=model,
+                    status="error",
+                    message="The previous import was kept: "
+                    + IN_USE.format(min(blocked)),
+                )
+
         completed: list[SyncedArtifact] = []
         message = "imported successfully"
         for source in sources:
@@ -282,7 +309,7 @@ class Syncer:
                 ValueError,
             ) as exc:
                 return self._partial_result(
-                    model, existing, completed, link_mode, str(exc)
+                    model, existing, completed, link_mode, explain(exc)
                 )
             completed.append(artifact)
             message = _format_import_message(import_result)
@@ -322,7 +349,7 @@ class Syncer:
             except (OSError, RuntimeError, ValueError) as exc:
                 # Keep the old record so its cleanup is retried; the new import
                 # is verified and will be adopted without another copy.
-                return SyncResult(model=model, status="error", message=str(exc))
+                return SyncResult(model=model, status="error", message=explain(exc))
         return result
 
     def _sync_artifact(
@@ -531,14 +558,49 @@ class Syncer:
         root = self.config.lmstudio_models_dir
         keep = self._targets(record)
         keep.update(artifact.import_alias_path for artifact in record.artifacts)
-        for name, other in records.items():
-            if name != record.canonical_name:
-                keep.update(self._targets(other))
-                keep.update(artifact.import_alias_path for artifact in other.artifacts)
+        keep.update(self._used_by_others(record.canonical_name, records))
         try:
             remove_import(existing, root, self.config.import_staging_dir, keep=keep)
         finally:
             self._forget_inventory()
+
+    def _deleted_after_import(
+        self,
+        model: OllamaModel,
+        existing: SyncRecord,
+        records: dict[str, SyncRecord],
+        import_mode: ImportMode,
+        paths: set[Path],
+    ) -> set[Path]:
+        """Which of ``paths`` replacing ``existing`` would have to delete."""
+        root = self.config.lmstudio_models_dir
+        staging = self.config.import_staging_dir
+        keep = self._used_by_others(model.canonical_name, records)
+        for artifact in model_artifacts(model):
+            name = _import_name(model, artifact, import_mode)
+            keep.add(destination_path(root, model.import_user_repo, name))
+            keep.add(staging / name)
+        targets = self._targets(existing)
+        references = symlink_references(root, strict=False)
+        return {
+            path
+            for path in paths - keep
+            # A --direct import's alias is Ollama's own blob, never deleted.
+            if (path in targets or path.parent.resolve() == staging.resolve())
+            and not references.errors
+            and not references.protects(path, removed=set())
+        }
+
+    def _used_by_others(
+        self, canonical_name: str, records: dict[str, SyncRecord]
+    ) -> set[Path]:
+        """Imports and aliases that models other than this one still use."""
+        used: set[Path] = set()
+        for name, other in records.items():
+            if name != canonical_name:
+                used.update(self._targets(other))
+                used.update(artifact.import_alias_path for artifact in other.artifacts)
+        return used
 
     def _confirm_bundle(
         self, model: OllamaModel, record: SyncRecord, status: str, message: str
@@ -720,7 +782,7 @@ def _ensure_import_alias(
                 raise
             if link_mode is LinkMode.HARD_LINK:
                 raise RuntimeError(
-                    f"Failed to create import alias: {exc}. Hard links are not "
+                    f"Failed to create import alias: {explain(exc)}. Hard links are not "
                     "possible here (another filesystem or btrfs subvolume, or a "
                     "blob owned by another user under fs.protected_hardlinks); "
                     "use --symbolic-link or --copy, or omit the flag to choose "
@@ -733,7 +795,7 @@ def _ensure_import_alias(
             os.replace(temporary, alias_path)
         return alias_path, True
     except OSError as exc:
-        raise RuntimeError(f"Failed to create import alias: {exc}") from exc
+        raise RuntimeError(f"Failed to create import alias: {explain(exc)}") from exc
     finally:
         if temporary != alias_path:
             temporary.unlink(missing_ok=True)

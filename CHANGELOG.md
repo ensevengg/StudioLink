@@ -47,6 +47,12 @@ All notable changes to StudioLink are documented here. Versions follow
   pending by `sdl status`, and the next sync makes them again: with `--direct`
   under the new name, without it as a normal import. If Ollama no longer has
   the weights, pull the model again first.
+- On Windows, `sdl sync` and `sdl prune` check that no other program has an old
+  import open before changing anything, and say which file to close. Sync used
+  to place the new import and then fail, leaving a file StudioLink did not
+  track; prune could delete half of a vision model.
+- Error messages show Windows paths without doubled backslashes, and explain
+  that symbolic links need Developer Mode.
 - `sdl prune` no longer deletes imports made from another Ollama store when
   that store can't be read, for example because its drive is unplugged. It
   treated their models as deleted from Ollama; with `--copy` the import could

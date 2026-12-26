@@ -15,6 +15,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("studiolink")
 
+_SHARING_VIOLATION = 32
+_PRIVILEGE_NOT_HELD = 1314
+SYMLINK_REFUSED = (
+    "Windows did not allow creating a symbolic link; turn on Developer Mode in "
+    "Windows Settings, or use --hard-link or --copy"
+)
+IN_USE = "{} is open in another program; close that program and try again"
+
 
 def link_target(path: Path) -> Path:
     """Return the absolute path a symlink points to, without following chains.
@@ -299,6 +307,41 @@ def remove_import(
         if alias.parent.resolve() == staging.resolve() and alias not in keep:
             if not references.protects(alias, removed=removed):
                 alias.unlink(missing_ok=True)
+
+
+def open_elsewhere(path: Path) -> bool:
+    """Whether another program holds ``path`` open so that it cannot be deleted.
+
+    Only Windows refuses that, and only for the hard link that was opened, so
+    Ollama using its blob does not count. Asking first keeps a sync or prune
+    from stopping halfway through a model's files.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        # Needs the same access as deleting, and changes nothing.
+        os.rename(path, path)
+    except OSError as exc:
+        return getattr(exc, "winerror", None) == _SHARING_VIOLATION
+    return False
+
+
+def explain(exc: BaseException) -> str:
+    """An error message for users, with a way forward where there is one.
+
+    ``str(OSError)`` shows paths as Python literals, doubling every backslash.
+    """
+    if not isinstance(exc, OSError) or not exc.strerror:
+        return str(exc)
+    winerror = getattr(exc, "winerror", None)
+    if winerror == _PRIVILEGE_NOT_HELD:
+        return SYMLINK_REFUSED
+    if exc.filename is None:
+        return str(exc)
+    if winerror == _SHARING_VIOLATION:
+        return IN_USE.format(exc.filename)
+    paths = " -> ".join(str(p) for p in (exc.filename, exc.filename2) if p is not None)
+    return f"{exc.strerror}: {paths}"
 
 
 def _is_link(path: Path) -> bool:
