@@ -13,6 +13,15 @@ All notable changes to StudioLink are documented here. Versions follow
   It still runs in full right before each deletion.
 - A folder in LM Studio that can be listed but not opened now stops that
   deletion on every Python version. On Python 3.14 it went unnoticed.
+- Faster first sync with `--hard-link` and `--symbolic-link` (the default
+  modes). Each sync still runs `lms import` until one import of a link mode
+  leaves exactly the link StudioLink would make, and nothing else, where
+  StudioLink expects it; StudioLink then creates the remaining links itself
+  instead of launching `lms` for every file (about 0.15 s each, more on a cold
+  or slow machine). If LM Studio's home pointer or settings change during the
+  sync, `lms import` proves the folder again. A link that fails falls back to
+  `lms import`. Copy mode is unchanged. Records of these imports store no
+  `lms` command line.
 
 ### Fixed
 
