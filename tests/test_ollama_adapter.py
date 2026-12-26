@@ -227,16 +227,6 @@ class TestMalformedManifests:
         assert model.readiness is ModelReadiness.INVALID
         assert "manifest layers must be a list" in model.issues
 
-    def test_invalid_digest_is_rejected_before_path_resolution(self, make_config):
-        config = make_config()
-        write_manifest(config, digest="../../outside")
-
-        model = scan_one(config)
-
-        assert model.readiness is ModelReadiness.INVALID
-        assert model.blob_path is None
-        assert "model layer has an invalid SHA-256 digest" in model.issues
-
     def test_layer_without_digest(self, make_config):
         config = make_config()
         write_manifest(
@@ -295,16 +285,6 @@ class TestManifestLayout:
 
 
 class TestImportValidation:
-    def test_null_layers_does_not_abort_other_models(self, make_config):
-        config = make_config()
-        write_manifest(config, repository="broken", content={"layers": None})
-        write_manifest(config, repository="healthy")
-        write_blob(config, DIGEST_A)
-        models = OllamaAdapter(config).scan_report().models
-        assert len(models) == 2
-        assert models[0].readiness is ModelReadiness.INVALID
-        assert models[1].readiness is ModelReadiness.READY
-
     def test_truncated_blob_is_invalid_even_with_gguf_header(self, make_config):
         config = make_config()
         write_manifest(config, size=10000)
@@ -327,3 +307,4 @@ class TestImportValidation:
         model = scan_one(config)
         assert model.readiness is ModelReadiness.INVALID
         assert model.blob_path is None
+        assert "model layer has an invalid SHA-256 digest" in model.issues

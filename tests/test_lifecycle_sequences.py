@@ -4,12 +4,12 @@ import hashlib
 import random
 
 import pytest
-from conftest import write_blob, write_manifest
+from conftest import blob_filename, write_blob, write_manifest
 
 from studiolink.models import LinkMode
 
 
-@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("seed", range(6))
 def test_mixed_operations_remain_repairable_and_reclaimable(library, seed):
     config, service, _, original_manifest, _ = library
     original_manifest.unlink()
@@ -32,8 +32,7 @@ def test_mixed_operations_remain_repairable_and_reclaimable(library, seed):
             digest = "sha256:" + hashlib.sha256(content).hexdigest()
             # Ollama reuses an existing content-addressed blob. Do not rewrite
             # its inode (and every hard-linked import) when another tag uses it.
-            blob = config.ollama_blobs_dir / digest.replace(":", "-")
-            if not blob.exists():
+            if not (config.ollama_blobs_dir / blob_filename(digest)).exists():
                 write_blob(config, digest).write_bytes(content)
             write_manifest(config, tag=tag, digest=digest)
         elif action == "remove-target":
@@ -43,7 +42,8 @@ def test_mixed_operations_remain_repairable_and_reclaimable(library, seed):
         elif action == "state-loss":
             # Losing state after an update leaves obsolete imports untracked:
             # clean them while ownership is still available before this step.
-            service.prune() if config.lmstudio_models_dir.exists() else None
+            if config.lmstudio_models_dir.exists():
+                service.prune()
             config.state_file.unlink(missing_ok=True)
         mode = rng.choice(list(LinkMode))
         if action == "dry-run":

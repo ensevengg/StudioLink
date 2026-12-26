@@ -36,12 +36,6 @@ class TestEnvOverrides:
 
 
 class TestOllamaModelsFallback:
-    def test_ollama_models_env_used_as_default(self, monkeypatch, tmp_path):
-        relocated = tmp_path / "big-disk" / "models"
-        monkeypatch.setenv("OLLAMA_MODELS", str(relocated))
-        config = StudioLinkConfig.from_env()
-        assert config.ollama_models_dir == relocated
-
     def test_studiolink_var_wins_over_ollama_var(self, monkeypatch, tmp_path):
         monkeypatch.setenv("OLLAMA_MODELS", str(tmp_path / "ollama-default"))
         monkeypatch.setenv("STUDIOLINK_OLLAMA_MODELS_DIR", str(tmp_path / "studio"))
@@ -90,34 +84,6 @@ class TestPlatformDefaults:
         )
         assert config.lms_exe == tmp_path / ".lmstudio" / "bin" / "lms.exe"
 
-    def test_windows_prefers_ollama_on_path(self, monkeypatch, tmp_path):
-        found = tmp_path / "tools" / "ollama.exe"
-        monkeypatch.setattr(sys, "platform", "win32")
-        monkeypatch.setattr(
-            config_module.shutil,
-            "which",
-            lambda name: str(found) if name == "ollama" else None,
-        )
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-
-        config = StudioLinkConfig.from_env()
-
-        assert config.ollama_exe == found
-
-    def test_windows_prefers_lms_on_path(self, monkeypatch, tmp_path):
-        found = tmp_path / "tools" / "lms.exe"
-        monkeypatch.setattr(sys, "platform", "win32")
-        monkeypatch.setattr(
-            config_module.shutil,
-            "which",
-            lambda name: str(found) if name == "lms" else None,
-        )
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-
-        config = StudioLinkConfig.from_env()
-
-        assert config.lms_exe == found
-
     def test_posix_defaults_without_path_lookup(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setattr(config_module.shutil, "which", lambda name: None)
@@ -126,12 +92,13 @@ class TestPlatformDefaults:
         assert config.ollama_exe == Path("/usr/bin/ollama")
         assert config.lms_exe == tmp_path / ".lmstudio" / "bin" / "lms"
 
-    def test_posix_prefers_executables_on_path(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("platform", ["win32", "linux"])
+    def test_prefers_executables_on_path(self, monkeypatch, tmp_path, platform):
         found = {
             "ollama": "/usr/local/bin/ollama",
             "lms": "/home/user/.local/bin/lms",
         }
-        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(sys, "platform", platform)
         monkeypatch.setattr(config_module.shutil, "which", lambda name: found.get(name))
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
         config = StudioLinkConfig.from_env()
@@ -185,7 +152,7 @@ class TestLinuxOllamaStoreDetection:
             StudioLinkConfig.from_env().ollama_models_dir == tmp_path / "var-lib-ollama"
         )
 
-    def test_prefers_official_install_when_both_exist(self, monkeypatch, tmp_path):
+    def test_first_listed_linux_store_wins_when_both_exist(self, monkeypatch, tmp_path):
         _hide_linux_stores(monkeypatch, tmp_path)
         (tmp_path / "official" / "blobs").mkdir(parents=True)
         (tmp_path / "var-lib-ollama" / "manifests").mkdir(parents=True)

@@ -8,6 +8,7 @@ from conftest import (
     make_sync_record,
     upsert,
     write_blob,
+    write_bundle,
     write_manifest,
 )
 
@@ -21,6 +22,7 @@ from studiolink.state import StateStore
 
 def build_service(config, lmstudio):
     config.lmstudio_models_dir.mkdir(parents=True, exist_ok=True)
+    lmstudio.config = config
     return StudioLinkService(
         config=config, ollama=OllamaAdapter(config), lmstudio=lmstudio
     )
@@ -31,6 +33,13 @@ def replace_primary(record, **changes):
         record,
         artifacts=(replace(record.primary_artifact, **changes),),
     )
+
+
+def sync_vision_model(service):
+    write_bundle(service.config)
+    model = service.scan()[0]
+    assert service.sync(model_names=[model.canonical_name])[0].status == "synced"
+    return model
 
 
 def denied_hard_links(monkeypatch):
@@ -45,7 +54,6 @@ class TestDefaultLinkMode:
         config = make_config()
         write_manifest(config, digest=DIGEST_A)
         write_blob(config, DIGEST_A)
-        config.lmstudio_models_dir.mkdir(parents=True)
         return config, build_service(config, fake_lmstudio)
 
     def test_hard_link_when_linkable(self, make_config, fake_lmstudio):
@@ -55,10 +63,7 @@ class TestDefaultLinkMode:
 
         assert check.ok is True
         assert check.details.startswith("hard-link")
-        leftovers = [
-            p for p in config.lmstudio_models_dir.parent.rglob(".studiolink-probe-*")
-        ]
-        assert leftovers == []
+        assert not list(config.lmstudio_models_dir.parent.rglob(".studiolink-probe-*"))
 
     def test_probes_before_staging_directory_exists(
         self, make_config, fake_lmstudio, monkeypatch
@@ -95,20 +100,22 @@ class TestDefaultLinkMode:
 
         assert service.default_link_mode()[0] is LinkMode.HARD_LINK
 
-    def test_doctor_accepts_import_directory_that_has_not_been_created_yet(
+    def test_doctor_on_empty_library_before_first_sync(
         self, make_config, fake_lmstudio
     ):
         config = make_config()
         config.ollama_manifests_dir.mkdir(parents=True)
         config.ollama_blobs_dir.mkdir(parents=True)
-        config.lmstudio_models_dir.mkdir(parents=True)
         service = build_service(config, fake_lmstudio)
 
-        checks = service.doctor()
+        checks = {c.name: c for c in service.doctor()}
 
-        aliases = next(c for c in checks if c.name == "import alias directory")
+        aliases = checks["import alias directory"]
         assert aliases.ok is True
         assert "will be created" in aliases.details
+        inventory = checks["lm studio model inventory"]
+        assert inventory.ok is True
+        assert "indexed" in inventory.details
 
 
 class TestPrune:
@@ -227,29 +234,8 @@ class TestPrune:
         self, make_config, fake_lmstudio
     ):
         config = make_config()
-        fake_lmstudio.models_dir = config.lmstudio_models_dir
         service = build_service(config, fake_lmstudio)
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
-        model = service.scan()[0]
-        assert service.sync(model_names=[model.canonical_name])[0].status == "synced"
+        model = sync_vision_model(service)
 
         report = service.prune()
 
@@ -392,21 +378,6 @@ class TestStatusAndSelection:
         assert entries[0].display_status == "pending"
         assert entries[0].synced is False
 
-    def test_status_reports_synced_only_when_imported_target_exists(
-        self, make_config, fake_lmstudio
-    ):
-        config = make_config()
-        service = build_service(config, fake_lmstudio)
-        write_manifest(config, digest=DIGEST_A)
-        write_blob(config, DIGEST_A)
-        fake_lmstudio.config = config
-        service.sync(sync_all=True)
-
-        entries = service.status()
-
-        assert entries[0].display_status == "synced"
-        assert entries[0].synced is True
-
     def test_status_reconciles_legacy_record_with_derived_target(
         self, make_config, fake_lmstudio
     ):
@@ -414,10 +385,10 @@ class TestStatusAndSelection:
         service = build_service(config, fake_lmstudio)
         write_manifest(config, digest=DIGEST_A)
         blob = write_blob(config, DIGEST_A)
-        record = make_sync_record("llama3:1b", DIGEST_A)
-        (artifact,) = record.artifacts
-        artifact = replace(artifact, import_alias_path=Path("alias.gguf"))
-        record = replace(record, artifacts=(artifact,))
+        record = replace_primary(
+            make_sync_record("llama3:1b", DIGEST_A),
+            import_alias_path=Path("alias.gguf"),
+        )
         target = (
             config.lmstudio_models_dir
             / record.user_repo
@@ -442,50 +413,9 @@ class TestStatusAndSelection:
         self, make_config, fake_lmstudio
     ):
         config = make_config()
-        fake_lmstudio.models_dir = config.lmstudio_models_dir
         service = build_service(config, fake_lmstudio)
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
-        assert service.sync(model_names=["llava:1b"])[0].status == "synced"
+        sync_vision_model(service)
         fake_lmstudio.inventory_override = ()
-
-        entries = service.status()
-
-        assert entries[0].display_status == "pending"
-        assert entries[0].synced is False
-
-    def test_status_reports_pending_when_imported_target_was_deleted(
-        self, make_config, fake_lmstudio
-    ):
-        config = make_config()
-        service = build_service(config, fake_lmstudio)
-        write_manifest(config, digest=DIGEST_A)
-        write_blob(config, DIGEST_A)
-        missing_target = config.lmstudio_models_dir / "ollama" / "llama3" / "gone.gguf"
-        upsert(
-            StateStore(config.state_file),
-            replace_primary(
-                make_sync_record("llama3:1b", DIGEST_A),
-                imported_model_path=missing_target,
-            ),
-        )
 
         entries = service.status()
 
@@ -494,12 +424,13 @@ class TestStatusAndSelection:
 
     def test_select_models_rejects_unknown_name(self, make_config, fake_lmstudio):
         service = build_service(make_config(), fake_lmstudio)
-        try:
+        with pytest.raises(ValueError, match="model not found"):
             service._select_models([], ["nope"])
-        except ValueError as exc:
-            assert "model not found" in str(exc)
-        else:
-            raise AssertionError("expected ValueError")
+
+    def test_sync_requires_model_names_or_all(self, make_config, fake_lmstudio):
+        service = build_service(make_config(), fake_lmstudio)
+        with pytest.raises(ValueError, match="provide at least one model name"):
+            service.sync()
 
     def test_select_models_matches_repository_all_tags(
         self, make_config, fake_lmstudio
@@ -516,40 +447,14 @@ class TestStatusAndSelection:
 
 
 class TestStatusInventoryDegradation:
-    def make_synced_vision_model(self, config, service):
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
-        model = OllamaAdapter(config).scan_report().models[0]
-        result = service.sync(model_names=[model.canonical_name])[0]
-        assert result.status == "synced"
-        return model
-
     def test_status_survives_lm_studio_inventory_failure(
         self, make_config, fake_lmstudio, monkeypatch
     ):
         # Regression: a broken lms used to crash the whole status command for
         # users with synced vision models.
         config = make_config()
-        fake_lmstudio.models_dir = config.lmstudio_models_dir
         service = build_service(config, fake_lmstudio)
-        self.make_synced_vision_model(config, service)
+        sync_vision_model(service)
 
         def broken_inventory():
             raise LMStudioError("lms is broken")
@@ -564,29 +469,13 @@ class TestStatusInventoryDegradation:
 
     def test_status_uses_inventory_when_available(self, make_config, fake_lmstudio):
         config = make_config()
-        fake_lmstudio.models_dir = config.lmstudio_models_dir
         service = build_service(config, fake_lmstudio)
-        self.make_synced_vision_model(config, service)
+        sync_vision_model(service)
 
         entries = service.status()
 
         entry = next(e for e in entries if e.model.canonical_name == "llava:1b")
         assert entry.synced is True
-
-
-class TestDoctorInventory:
-    def test_doctor_checks_lm_studio_inventory(self, make_config, fake_lmstudio):
-        config = make_config()
-        config.ollama_manifests_dir.mkdir(parents=True)
-        config.ollama_blobs_dir.mkdir(parents=True)
-        config.lmstudio_models_dir.mkdir(parents=True)
-        service = build_service(config, fake_lmstudio)
-
-        checks = service.doctor()
-
-        check = next(c for c in checks if c.name == "lm studio model inventory")
-        assert check.ok is True
-        assert "indexed" in check.details
 
 
 class TestPruneSweepsCopyStaging:

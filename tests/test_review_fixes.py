@@ -1,4 +1,4 @@
-"""Regression tests for PR #5 review findings."""
+"""Escaping destinations, symlinked roots, and other edge cases of sync and prune."""
 
 from __future__ import annotations
 
@@ -11,11 +11,14 @@ import pytest
 from conftest import (
     DIGEST_A,
     DIGEST_B,
+    make_ollama_model,
     make_sync_record,
     write_blob,
+    write_bundle,
     write_manifest,
 )
 from test_import_lifecycle import destination
+from test_syncer import scan_models, sync_kwargs
 
 import studiolink.syncer as syncer_module
 from studiolink.files import artifact_destination, destination_path
@@ -23,47 +26,20 @@ from studiolink.models import LinkMode, SyncedArtifact
 from studiolink.state import StateStore
 from studiolink.transactions import TRANSACTIONS
 
-PROJECTOR_DIGEST = "sha256:" + "c" * 64
 
-
-def write_bundle(config, model_digest):
-    write_manifest(
-        config,
-        repository="llava",
-        content={
-            "layers": [
-                {
-                    "mediaType": "application/vnd.ollama.image.model",
-                    "digest": model_digest,
-                },
-                {
-                    "mediaType": "application/vnd.ollama.image.projector",
-                    "digest": PROJECTOR_DIGEST,
-                },
-            ]
-        },
-    )
-    write_blob(config, model_digest)
-    write_blob(config, PROJECTOR_DIGEST)
-
-
-def symlink_or_skip(link: Path, target: Path, **kwargs) -> None:
-    try:
-        link.symlink_to(target, **kwargs)
-    except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows
-        pytest.skip(f"symlinks unavailable: {exc}")
-
-
-def test_sync_rejects_repository_directory_escaping_models_root(library, tmp_path):
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_sync_rejects_repository_directory_escaping_models_root(
+    library, tmp_path, dry_run
+):
     config, service, adapter, _, _ = library
     outside = tmp_path / "elsewhere"
     outside.mkdir()
     config.lmstudio_models_dir.mkdir(parents=True)
-    symlink_or_skip(
-        config.lmstudio_models_dir / "ollama", outside, target_is_directory=True
+    (config.lmstudio_models_dir / "ollama").symlink_to(
+        outside, target_is_directory=True
     )
 
-    result = service.sync(sync_all=True)[0]
+    result = service.sync(sync_all=True, dry_run=dry_run)[0]
 
     assert result.status == "error"
     assert "outside the configured models directory" in result.message
@@ -72,25 +48,11 @@ def test_sync_rejects_repository_directory_escaping_models_root(library, tmp_pat
     assert StateStore(config.state_file).get_all_records() == {}
 
 
-def test_sync_dry_run_reports_escaping_destination(library, tmp_path):
-    config, service, _, _, _ = library
-    outside = tmp_path / "elsewhere"
-    outside.mkdir()
-    config.lmstudio_models_dir.mkdir(parents=True)
-    symlink_or_skip(
-        config.lmstudio_models_dir / "ollama", outside, target_is_directory=True
-    )
-
-    result = service.sync(sync_all=True, dry_run=True)[0]
-
-    assert result.status == "error"
-
-
 def test_destinations_share_one_spelling_through_a_symlinked_root(tmp_path):
     real = tmp_path / "real-models"
     real.mkdir()
     alias_root = tmp_path / "models"
-    symlink_or_skip(alias_root, real, target_is_directory=True)
+    alias_root.symlink_to(real, target_is_directory=True)
     recorded = real / "ollama" / "llama3" / "weights.gguf"
     record = make_sync_record()
     artifact = SyncedArtifact(
@@ -108,8 +70,6 @@ def test_destinations_share_one_spelling_through_a_symlinked_root(tmp_path):
 
 
 def test_registry_port_never_reaches_repository_name():
-    from conftest import make_ollama_model
-
     model = make_ollama_model(
         "localhost:5000/team/coder:1b",
         registry="localhost:5000",
@@ -146,7 +106,7 @@ def test_prune_keeps_destination_an_untracked_symlink_depends_on(library):
     target = destination(config, service.scan()[0])
     manual = config.lmstudio_models_dir / "manual" / "model" / "saved.gguf"
     manual.parent.mkdir(parents=True)
-    symlink_or_skip(manual, target)
+    manual.symlink_to(target)
     manifest.unlink()
     blob.unlink()
 
@@ -159,8 +119,6 @@ def test_prune_keeps_destination_an_untracked_symlink_depends_on(library):
 
 
 def test_rejected_replacement_bundle_keeps_previous_bundle(make_syncer, monkeypatch):
-    from test_syncer import scan_models, sync_kwargs
-
     syncer, config, fake = make_syncer()
     write_bundle(config, DIGEST_A)
     first = syncer.sync(scan_models(config), **sync_kwargs())[0]
@@ -184,8 +142,6 @@ def test_rejected_replacement_bundle_keeps_previous_bundle(make_syncer, monkeypa
 
 
 def test_copy_reuse_falls_back_when_hardlinks_are_unsupported(make_syncer, monkeypatch):
-    from test_syncer import scan_models, sync_kwargs
-
     syncer, config, fake = make_syncer()
     write_manifest(config, tag="1b", digest=DIGEST_A)
     write_manifest(config, tag="latest", digest=DIGEST_A)

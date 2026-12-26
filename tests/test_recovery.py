@@ -7,8 +7,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from conftest import DIGEST_A, DIGEST_B, write_blob, write_manifest
-from test_review_fixes import write_bundle
+from conftest import DIGEST_A, DIGEST_B, write_blob, write_bundle, write_manifest
 
 import studiolink.syncer as syncer_module
 from studiolink.models import ImportMode, LinkMode

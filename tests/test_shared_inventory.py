@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-import random
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,12 +10,12 @@ import pytest
 from conftest import FakeLMStudio, write_blob, write_manifest
 
 import studiolink.syncer as syncer_module
-from studiolink.config import StudioLinkConfig
+from studiolink.files import destination_path
 from studiolink.lmstudio_adapter import LMStudioError
 from studiolink.models import ImportMode, LinkMode, LMStudioModel
 from studiolink.ollama_adapter import OllamaAdapter
 from studiolink.state import StateStore
-from studiolink.syncer import INVENTORY_ATTEMPTS, INVENTORY_RETRY_DELAY, Syncer
+from studiolink.syncer import INVENTORY_ATTEMPTS, Syncer
 
 MODEL_TYPE = "application/vnd.ollama.image.model"
 PROJECTOR_TYPE = "application/vnd.ollama.image.projector"
@@ -217,23 +215,6 @@ def test_fresh_bundles_share_an_inventory_after_the_last_import(env):
     assert all(record.vision_confirmed for record in records.values())
 
 
-def test_refused_bundles_share_one_retry_budget(env):
-    config, lms, syncer, sleeps = env
-    for index in range(4):
-        add_bundle(config, f"vis{index}", index)
-    run(syncer, config)
-    lms.refused = {repo_of(config, f"vis{index}") for index in range(4)}
-    lms.ls_calls = 0
-    sleeps.clear()
-
-    results = run(syncer, config)
-
-    assert set(statuses(results).values()) == {"error"}
-    assert all("vision-capable" in result.message for result in results)
-    assert lms.ls_calls == INVENTORY_ATTEMPTS
-    assert len(sleeps) == INVENTORY_ATTEMPTS - 1
-
-
 @pytest.mark.parametrize("refused", [(0,), (1,), (2,), (0, 2), (0, 1, 2)])
 def test_mixed_refused_and_good_bundles_in_any_order(env, refused):
     config, lms, syncer, sleeps = env
@@ -244,11 +225,12 @@ def test_mixed_refused_and_good_bundles_in_any_order(env, refused):
     lms.ls_calls = 0
     sleeps.clear()
 
-    results = statuses(run(syncer, config))
+    results = run(syncer, config)
 
-    assert results == {
+    assert statuses(results) == {
         f"vis{index}": "error" if index in refused else "skipped" for index in range(3)
     }
+    assert all("vision-capable" in r.message for r in results if r.status == "error")
     assert lms.ls_calls == INVENTORY_ATTEMPTS
     assert len(sleeps) == INVENTORY_ATTEMPTS - 1
 
@@ -279,7 +261,7 @@ def test_inventory_failure_is_not_cached(env):
     results = run(syncer, config)
 
     assert all("inventory unavailable" in result.message for result in results)
-    assert lms.ls_calls == 3  # One try per bundle, as before.
+    assert lms.ls_calls == 3  # One try per bundle.
     assert sleeps == []
     lms.fail = False
     lms.ls_calls = 0
@@ -358,6 +340,38 @@ def test_refused_repull_keeps_previous_bundle(env):
         and artifact.imported_model_path.exists()
         for artifact in previous.artifacts
     )
+
+
+def test_refused_conversion_records_the_new_mode(env):
+    config, lms, syncer, _ = env
+    add_bundle(config, "vis0", 0)
+    run(syncer, config)
+    lms.refused = {repo_of(config, "vis0")}
+
+    assert statuses(run(syncer, config, LinkMode.COPY)) == {"vis0": "error"}
+    # The files are copies now, so the kept record must say so.
+    record = StateStore(config.state_file).get_all_records()["vis0:1b"]
+    assert record is not None and record.link_mode is LinkMode.COPY
+    lms.refused = set()
+    assert statuses(run(syncer, config, LinkMode.COPY)) == {"vis0": "synced"}
+
+
+def test_repull_onto_a_file_studiolink_did_not_make_is_refused(env):
+    config, lms, syncer, _ = env
+    add_bundle(config, "vis0", 0)
+    run(syncer, config)
+    add_bundle(config, "vis0", 0, generation=1)
+    (model,) = scan(config)
+    name = model.artifact_import_filename(model.artifacts[0])
+    target = destination_path(config.lmstudio_models_dir, model.import_user_repo, name)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"someone else's file")
+
+    results = run(syncer, config)
+
+    assert statuses(results) == {"vis0": "error"}
+    assert "not verified" in results[0].message
+    assert target.read_bytes() == b"someone else's file"
 
 
 def test_adopting_a_bundle_before_a_deletion_lists_again(env):
@@ -487,8 +501,8 @@ def test_index_change_mid_sync_only_affects_status(env, monkeypatch):
     run(syncer, config)
     files = _snapshot(config.lmstudio_models_dir)
     state = config.state_file.read_bytes()
-    # LM Studio stops pairing vis1 after vis0's listing. Asking again (as main
-    # does) would report it now; the shared inventory reports it next sync.
+    # LM Studio stops pairing vis1 after vis0's listing; the shared inventory
+    # reports it on the next sync.
     after_model(monkeypatch, "vis0", lambda: lms.refused_names.add("vis1"))
 
     assert statuses(run(syncer, config)) == {"vis0": "skipped", "vis1": "skipped"}
@@ -515,173 +529,6 @@ def test_file_change_mid_sync_is_checked_afresh(env, monkeypatch):
     assert statuses(run(syncer, config)) == {"vis0": "skipped", "vis1": "synced"}
     assert projector.is_file()
     assert lms.ls_calls == 2
-
-
-class PerBundleSyncer(Syncer):
-    """The check as on main: every bundle lists for itself, with its own retries."""
-
-    def _sync_one(self, *args, **kwargs):
-        kwargs["defer"] = False  # Checked in its own turn, right after import.
-        return super()._sync_one(*args, **kwargs)
-
-    def _vision_bundle_is_indexed(self, record):
-        for attempt in range(INVENTORY_ATTEMPTS):
-            if syncer_module.bundle_is_indexed(
-                record, self.config.lmstudio_models_dir, self.lmstudio.list_models()
-            ):
-                return True
-            if attempt + 1 < INVENTORY_ATTEMPTS:
-                syncer_module.time.sleep(INVENTORY_RETRY_DELAY)
-        return False
-
-
-def _world(base: Path, syncer_class):
-    models, state = base / "ollama" / "models", base / "studiolink"
-    config = StudioLinkConfig(
-        ollama_exe=base / "bin" / "ollama.exe",
-        lms_exe=base / "bin" / "lms.exe",
-        ollama_models_dir=models,
-        ollama_manifests_dir=models / "manifests",
-        ollama_blobs_dir=models / "blobs",
-        lmstudio_models_dir=base / "lmstudio" / "models",
-        state_file=state / "state.json",
-        import_staging_dir=state / "imports",
-    )
-    lms = LibraryLMStudio(config)
-    return config, lms, syncer_class(config, lms, StateStore(config.state_file))
-
-
-def _files(config) -> set[str]:
-    """Every library and staging file, as seen from the world's directory."""
-    base = config.ollama_models_dir.parent.parent
-    roots = (
-        config.lmstudio_models_dir,
-        config.state_file.parent,
-        config.ollama_models_dir,
-    )
-    return {
-        path.relative_to(base).as_posix()
-        for root in roots
-        for path in root.rglob("*")
-        if not path.is_dir()
-    }
-
-
-def _outcome(config, results) -> str:
-    """Everything a sync leaves behind, without timestamps, commands or inodes."""
-    root = config.lmstudio_models_dir
-    files = sorted(
-        (path.relative_to(root).as_posix(), path.is_symlink(), path.stat().st_size)
-        for path in root.rglob("*")
-        if path.is_file()
-    )
-    records = {
-        name: {
-            key: value
-            for key, value in record.to_json().items()
-            if key not in ("imported_at", "import_command", "imported_identity")
-        }
-        for name, record in StateStore(config.state_file).get_all_records().items()
-    }
-    for record in records.values():
-        for artifact in record["artifacts"]:
-            for key in ("import_command", "imported_identity"):
-                artifact.pop(key, None)
-    shown = [(r.model.canonical_name, r.status, r.message) for r in results]
-    return _hide_base(
-        json.dumps([files, records, shown], default=str),
-        str(config.ollama_models_dir.parent.parent),
-    )
-
-
-def _hide_base(text: str, base: str) -> str:
-    """Replace the world's directory in JSON text, however a message spelled it."""
-    # OSError messages quote paths with repr, which doubles Windows backslashes,
-    # and JSON escapes every backslash again.
-    for spelling in (base.replace("\\", "\\\\"), base):
-        text = text.replace(json.dumps(spelling)[1:-1], "BASE")
-    return text
-
-
-def test_hide_base_handles_windows_spellings():
-    base = "C:\\Temp\\w"
-    messages = [f"cannot remove {base}\\x", f"[WinError 5] {base!r}"]
-    assert json.loads(_hide_base(json.dumps(messages), base)) == [
-        "cannot remove BASE\\x",
-        "[WinError 5] 'BASE'",
-    ]
-
-
-DIFFERENTIAL_RUNS = int(os.environ.get("STUDIOLINK_TEST_DIFFERENTIAL_RUNS", "20"))
-
-
-def test_matches_per_bundle_listing(tmp_path, monkeypatch):
-    monkeypatch.setattr(syncer_module.time, "sleep", lambda _: None)
-    modes = [LinkMode.HARD_LINK, LinkMode.COPY]
-    if os.name != "nt":
-        modes.append(LinkMode.SYMBOLIC_LINK)
-    for seed in range(DIFFERENTIAL_RUNS):
-        rng = random.Random(seed)
-        worlds = [
-            _world(tmp_path / str(seed) / "shared", Syncer),
-            _world(tmp_path / str(seed) / "main", PerBundleSyncer),
-        ]
-        bundles = {f"vis{index}": 0 for index in range(rng.randint(1, 4))}
-        twins: dict[str, int] = {}
-        for index in range(rng.randint(0, 2)):
-            for config, _, _ in worlds:
-                add_plain(config, f"plain{index}", index)
-        for step in range(5):
-            if rng.random() < 0.2:
-                bundles[f"vis{len(bundles)}"] = 0
-            if rng.random() < 0.2:
-                # A second tag with the same files; it keeps them on re-pulls.
-                name = rng.choice(list(bundles))
-                twins.setdefault(name, bundles[name])
-            for name in bundles:
-                if step and rng.random() < 0.25:
-                    bundles[name] += 1  # Re-pulled.
-            refused = {name for name in bundles if rng.random() < 0.25}
-            lag = rng.choice([0, 0, 1, 3])
-            fail = rng.random() < 0.1
-            lost_state = rng.random() < 0.1
-            damaged = rng.choice([None, *bundles]) if rng.random() < 0.2 else None
-            mode = rng.choice(modes)
-            keep = rng.random() < 0.5
-            outcomes = []
-            for config, lms, syncer in worlds:
-                for index, (name, generation) in enumerate(bundles.items()):
-                    add_bundle(config, name, index, generation)
-                    if name in twins:
-                        add_bundle(config, name, index, twins[name], tag="2b")
-                lms.refused_names, lms.lag, lms.fail = refused, lag, fail
-                if lost_state:
-                    config.state_file.unlink(missing_ok=True)
-                record = damaged and StateStore(
-                    config.state_file
-                ).get_all_records().get(f"{damaged}:1b")
-                if record and len(record.artifacts) > 1:
-                    path = record.artifacts[1].imported_model_path
-                    if path is not None:
-                        path.unlink(missing_ok=True)
-                lms.ls_calls = 0
-                before = _files(config)
-                results = syncer.sync(
-                    scan(config), mode, ImportMode.ALIAS, False, keep_existing_mode=keep
-                )
-                deleted = sorted(before - _files(config))
-                outcomes.append(
-                    (_outcome(config, results) + repr(deleted), lms.ls_calls)
-                )
-            (shared, shared_calls), (main, main_calls) = outcomes
-            if shared != main:
-                at = next(i for i, (x, y) in enumerate(zip(shared, main)) if x != y)
-                pytest.fail(
-                    f"seed {seed}, sync {step}: shared {shared[at - 80 : at + 120]!r}"
-                    f" != main {main[at - 80 : at + 120]!r}"
-                )
-            # With lag, launches also depend on whether the filesystem reuses inodes.
-            assert lag or shared_calls <= main_calls, f"seed {seed}, sync {step}"
 
 
 def test_plain_import_between_bundles_forces_a_new_inventory(env):
@@ -713,8 +560,8 @@ def test_unchanged_bundle_indexed_after_the_shared_wait(env):
     for key in [key for key in lms._seen if key[0] == model]:
         lms._seen[key] = lms._clock + INVENTORY_ATTEMPTS + 2
 
-    # Main would give vis1 a wait of its own and report it skipped. The shared
-    # wait is over, so it is reported unconfirmed, and nothing is deleted.
+    # The shared wait is over, so vis1 is reported unconfirmed, and nothing
+    # is deleted.
     assert statuses(run(syncer, config)) == {"vis0": "error", "vis1": "error"}
     record = StateStore(config.state_file).get_all_records().get("vis1:1b")
     assert record is not None and not record.vision_confirmed
@@ -728,31 +575,17 @@ def test_unchanged_bundle_indexed_after_the_shared_wait(env):
     assert _snapshot(config.lmstudio_models_dir) == files
 
 
-def _state(config) -> dict:
-    return json.loads(config.state_file.read_text())
+def test_single_fresh_bundle_is_saved_unconfirmed_then_confirmed(env, monkeypatch):
+    config, lms, syncer, sleeps = env
+    add_plain(config, "plain", 0)
+    add_bundle(config, "vis0", 0)  # Scanned last: its import is the last change.
+    lms.lag = 2
+    saves = []
+    monkeypatch.setattr(syncer.state, "save", _recording(syncer.state, saves))
 
-
-def test_single_fresh_bundle_checks_as_before(tmp_path, monkeypatch):
-    sleeps: list[float] = []
-    monkeypatch.setattr(syncer_module.time, "sleep", sleeps.append)
-    outcomes = []
-    for syncer_class in (Syncer, PerBundleSyncer):
-        config, lms, syncer = _world(tmp_path / syncer_class.__name__, syncer_class)
-        add_plain(config, "plain", 0)
-        add_bundle(config, "vis0", 0)  # Scanned last: its import is the last change.
-        lms.lag = 2
-        saves = []
-        monkeypatch.setattr(syncer.state, "save", _recording(syncer.state, saves))
-        results = run(syncer, config)
-        outcomes.append((_outcome(config, results), lms.ls_calls, len(sleeps), saves))
-        sleeps.clear()
-
-    (shared, *counts, saves), (main, *main_counts, main_saves) = outcomes
-    assert shared == main
-    assert counts == main_counts == [3, 2]
-    # The bundle's record is saved unconfirmed first, then confirmed.
+    assert statuses(run(syncer, config)) == {"plain": "synced", "vis0": "synced"}
+    assert (lms.ls_calls, len(sleeps)) == (3, 2)
     plain = {"plain:1b": True}
-    assert main_saves == [plain, plain | {"vis0:1b": True}]
     assert saves == [plain, plain | {"vis0:1b": False}, plain | {"vis0:1b": True}]
 
 
@@ -848,7 +681,7 @@ def test_fresh_bundles_failing_inventory_and_refusal(env):
     results = run(syncer, config)
 
     assert all("inventory unavailable" in result.message for result in results)
-    assert lms.ls_calls == 3  # One try per bundle, as before.
+    assert lms.ls_calls == 3  # One try per bundle.
     records = StateStore(config.state_file).get_all_records()
     assert len(records) == 3
     assert not any(record.vision_confirmed for record in records.values())

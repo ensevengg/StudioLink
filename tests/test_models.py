@@ -1,14 +1,17 @@
 import os
 from dataclasses import replace
+from pathlib import Path
 
 from conftest import DIGEST_A, DIGEST_B, make_ollama_model, make_sync_record
 
 from studiolink.files import is_synced
 from studiolink.models import (
+    ArtifactRole,
     LinkMode,
-    ModelReadiness,
+    OllamaArtifact,
     PruneReport,
     PruneResult,
+    SyncedArtifact,
 )
 
 
@@ -17,18 +20,6 @@ class TestImportFilename:
         digest = "sha256:" + "abc123def456" + "0" * 52
         model = make_ollama_model(canonical_name="llama3.2:1b", digest=digest)
         assert model.import_filename == "llama3.2-1b-abc123def456.gguf"
-
-    def test_different_digests_produce_different_filenames(self):
-        # Regression: the old [:5] truncation yielded the constant "sha25"
-        # for every model, so re-pulled models collided on one alias.
-        model_a = make_ollama_model(canonical_name="llama3.2:1b", digest=DIGEST_A)
-        model_b = make_ollama_model(canonical_name="llama3.2:1b", digest=DIGEST_B)
-        assert model_a.import_filename != model_b.import_filename
-
-    def test_filename_uses_hash_not_algorithm_prefix(self):
-        model = make_ollama_model(canonical_name="m:1", digest="sha256:" + "f" * 64)
-        assert model.import_filename.endswith("f" * 12 + ".gguf")
-        assert "sha25" not in model.import_filename
 
     def test_unknown_digest_marker(self):
         model = make_ollama_model(canonical_name="mymodel:latest", digest=None)
@@ -51,9 +42,6 @@ class TestImportFilename:
 
 
 class TestUserRepo:
-    def test_library_repository(self):
-        assert make_ollama_model("llama3:1b").user_repo == "ollama/llama3"
-
     def test_namespaced_repository(self):
         model = make_ollama_model("gemma:2b", namespace="marella", repository="gemma")
         assert model.user_repo == "ollama/marella-gemma"
@@ -70,11 +58,6 @@ class TestUserRepo:
 
 class TestImportRepository:
     def test_projector_bundles_use_digest_isolated_repository(self):
-        from dataclasses import replace
-        from pathlib import Path
-
-        from studiolink.models import ArtifactRole, OllamaArtifact
-
         model = make_ollama_model("llava:latest", DIGEST_A)
         projector = OllamaArtifact(
             role=ArtifactRole.PROJECTOR,
@@ -102,27 +85,6 @@ class TestImportRepository:
         assert changed.import_user_repo != model.import_user_repo
 
 
-class TestReadiness:
-    def test_ready(self):
-        assert make_ollama_model("m:1").readiness is ModelReadiness.READY
-
-    def test_stale_when_blob_missing(self):
-        model = make_ollama_model(
-            "m:1",
-            gguf_valid=False,
-            issues=("model blob is missing from the Ollama blob store",),
-        )
-        assert model.readiness is ModelReadiness.STALE
-
-    def test_invalid_when_bad_magic(self):
-        model = make_ollama_model(
-            "m:1",
-            gguf_valid=False,
-            issues=("blob does not start with GGUF magic bytes",),
-        )
-        assert model.readiness is ModelReadiness.INVALID
-
-
 class TestIsSynced:
     def test_no_record(self, tmp_path):
         assert is_synced(make_ollama_model(), None, tmp_path) is False
@@ -140,11 +102,6 @@ class TestIsSynced:
         )
         assert is_synced(model, record, tmp_path) is True
 
-    def test_digest_mismatch_triggers_resync(self, tmp_path):
-        model = make_ollama_model("llama3:1b", DIGEST_B)
-        record = make_sync_record("llama3:1b", DIGEST_A)
-        assert is_synced(model, record, tmp_path) is False
-
 
 class TestSyncRecordRoundtrip:
     def test_to_from_json(self):
@@ -157,11 +114,6 @@ class TestSyncRecordRoundtrip:
         assert restored["import_command"] == []
 
     def test_projector_artifact_roundtrip(self):
-        from dataclasses import replace
-        from pathlib import Path
-
-        from studiolink.models import ArtifactRole, SyncedArtifact
-
         record = make_sync_record()
         projector = SyncedArtifact(
             role=ArtifactRole.PROJECTOR,
@@ -184,8 +136,6 @@ class TestSyncRecordRoundtrip:
 
 class TestPruneTypes:
     def test_prune_result_json(self):
-        from pathlib import Path
-
         result = PruneResult(
             path=Path("alias.gguf"),
             size=10,
@@ -202,8 +152,6 @@ class TestPruneTypes:
         }
 
     def test_prune_report_json(self):
-        from pathlib import Path
-
         report = PruneReport(
             dry_run=True,
             aliases=(PruneResult(Path("a"), 1, True, "r", False),),

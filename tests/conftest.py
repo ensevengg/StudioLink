@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+import studiolink.lmstudio_adapter as adapter_module  # noqa: E402
 from studiolink.config import StudioLinkConfig  # noqa: E402
 from studiolink.lmstudio_adapter import LMStudioError  # noqa: E402
 from studiolink.models import (  # noqa: E402
@@ -28,10 +30,14 @@ from studiolink.models import (  # noqa: E402
     SyncedArtifact,
     SyncRecord,
 )
+from studiolink.transactions import TRANSACTIONS  # noqa: E402
 
 MODEL_MEDIA_TYPE = "application/vnd.ollama.image.model"
+PROJECTOR_MEDIA_TYPE = "application/vnd.ollama.image.projector"
 DIGEST_A = "sha256:" + "a" * 64
 DIGEST_B = "sha256:" + "b" * 64
+LINK_MODES = [LinkMode.HARD_LINK, LinkMode.SYMBOLIC_LINK]
+PROJECTOR_DIGEST = "sha256:" + "c" * 64
 
 STUDIO_ENV_VARS = (
     "STUDIOLINK_OLLAMA_EXE",
@@ -96,25 +102,36 @@ def clean_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+def config_at(root: Path, **overrides) -> StudioLinkConfig:
+    models_dir = root / "ollama" / "models"
+    state_dir = root / "studiolink"
+    values = dict(
+        ollama_exe=root / "bin" / "ollama.exe",
+        lms_exe=root / "bin" / "lms.exe",
+        ollama_models_dir=models_dir,
+        ollama_manifests_dir=models_dir / "manifests",
+        ollama_blobs_dir=models_dir / "blobs",
+        lmstudio_models_dir=root / "lmstudio" / "models",
+        state_file=state_dir / "state.json",
+        import_staging_dir=state_dir / "imports",
+    )
+    values.update(overrides)
+    return StudioLinkConfig(**values)
+
+
 @pytest.fixture
 def make_config(tmp_path):
-    def _make(**overrides):
-        models_dir = tmp_path / "ollama" / "models"
-        state_dir = tmp_path / "studiolink"
-        values = dict(
-            ollama_exe=tmp_path / "bin" / "ollama.exe",
-            lms_exe=tmp_path / "bin" / "lms.exe",
-            ollama_models_dir=models_dir,
-            ollama_manifests_dir=models_dir / "manifests",
-            ollama_blobs_dir=models_dir / "blobs",
-            lmstudio_models_dir=tmp_path / "lmstudio" / "models",
-            state_file=state_dir / "state.json",
-            import_staging_dir=state_dir / "imports",
-        )
-        values.update(overrides)
-        return StudioLinkConfig(**values)
+    return lambda **overrides: config_at(tmp_path, **overrides)
 
-    return _make
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """A throwaway home, so reading what lms reads never touches the real one."""
+    path = tmp_path / "home"
+    path.mkdir()
+    monkeypatch.setenv("HOME", str(path))
+    monkeypatch.setenv("USERPROFILE", str(path))
+    return path
 
 
 def upsert(store, record) -> None:
@@ -159,6 +176,33 @@ def write_manifest(
         }
     manifest_path.write_text(json.dumps(content), encoding="utf-8")
     return manifest_path
+
+
+def write_bundle(
+    config: StudioLinkConfig,
+    model_digest: str = DIGEST_A,
+    projector_digest: str = PROJECTOR_DIGEST,
+    *,
+    model_first: bool = True,
+    tag: str = "1b",
+    blobs: bool = True,
+) -> Path:
+    """Write a llava manifest with a projector layer, plus any missing blobs."""
+    layers = [
+        {"mediaType": MODEL_MEDIA_TYPE, "digest": model_digest},
+        {"mediaType": PROJECTOR_MEDIA_TYPE, "digest": projector_digest},
+    ]
+    if not model_first:
+        layers.reverse()
+    manifest = write_manifest(
+        config, repository="llava", tag=tag, content={"layers": layers}
+    )
+    for digest in (model_digest, projector_digest) if blobs else ():
+        # Rewriting an existing blob would change its mtime and so the
+        # recorded identity of every import hard-linked to it.
+        if not (config.ollama_blobs_dir / blob_filename(digest)).exists():
+            write_blob(config, digest)
+    return manifest
 
 
 def make_ollama_model(
@@ -225,17 +269,15 @@ def make_sync_record(
 class FakeLMStudio:
     """In-memory LMStudioPort double."""
 
-    def __init__(self) -> None:
+    def __init__(self, config: StudioLinkConfig | None = None) -> None:
         self.calls: list[dict] = []
         self.fail_for: set[str] = set()
-        self.config: StudioLinkConfig | None = None
-        self.models_dir: Path | None = None
+        # With a config, imports and inventory use its LM Studio directory.
+        self.config = config
         self.inventory_override: tuple[LMStudioModel, ...] | None = None
 
     def _root(self) -> Path | None:
-        if self.config is not None:
-            return self.config.lmstudio_models_dir
-        return self.models_dir
+        return self.config.lmstudio_models_dir if self.config else None
 
     def get_version(self) -> str | None:
         return "0.3.17 (fake)"
@@ -290,6 +332,80 @@ class FakeLMStudio:
         )
 
 
+class FakeLmsCli:
+    """Stands in for subprocess.run as an ``lms`` that imports into ``root``.
+
+    ``hang`` and ``fail`` name lms commands; ``behaviour(count, command)`` may
+    return an import's result instead.
+    """
+
+    def __init__(self, root: Path, behaviour=None) -> None:
+        self.root = root
+        self.behaviour = behaviour
+        self.launches: list[tuple[str, float | None]] = []
+        self.imports: list[list[str]] = []
+        self.hang: set[str] = set()
+        self.fail: set[str] = set()
+        self.missing = False
+
+    def count(self, name: str) -> int:
+        return sum(1 for launched, _ in self.launches if launched == name)
+
+    def __call__(self, command, **kwargs):
+        name = command[1]
+        self.launches.append((name, kwargs.get("timeout")))
+        if self.missing:
+            raise FileNotFoundError("lms is missing")
+        if name in self.hang:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if name in self.fail:
+            raise subprocess.CalledProcessError(1, command, "", "lms broke")
+        if name == "ls":
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.ls()), "")
+        if name != "import":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        self.imports.append(list(command))
+        if self.behaviour is not None:
+            result = self.behaviour(len(self.imports), command)
+            if result is not None:
+                return result
+        source = Path(command[2])
+        target = self.root / command[command.index("--user-repo") + 1] / source.name
+        if "--dry-run" not in command:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if "--hard-link" in command:
+                os.link(source, target)
+            elif "--symbolic-link" in command:
+                target.symlink_to(source)
+            else:
+                shutil.copyfile(source, target)
+        return subprocess.CompletedProcess(command, 0, "done", "")
+
+    def ls(self) -> list[dict]:
+        return [
+            {
+                "modelKey": path.stem,
+                "path": path.relative_to(self.root).as_posix(),
+                "vision": any(path.parent.glob("mmproj-*.gguf")),
+                "type": "llm",
+            }
+            for path in self.root.rglob("*.gguf")
+            if TRANSACTIONS not in path.relative_to(self.root).parts
+            and not path.name.startswith("mmproj-")
+        ]
+
+
+def use_lms_cli(monkeypatch, config, fake):
+    """Run ``fake`` as lms, with LM Studio set to use StudioLink's folder."""
+    monkeypatch.setattr(
+        adapter_module,
+        "lmstudio_models_directory",
+        lambda home: config.lmstudio_models_dir,
+    )
+    monkeypatch.setattr(subprocess, "run", fake)
+    return fake
+
+
 @pytest.fixture
 def fake_lmstudio() -> FakeLMStudio:
     return FakeLMStudio()
@@ -309,16 +425,10 @@ def make_syncer(make_config, fake_lmstudio):
     return _make
 
 
-class FilesystemLMStudio(FakeLMStudio):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-
-
 @pytest.fixture
 def library(make_config):
     config = make_config()
-    adapter = FilesystemLMStudio(config)
+    adapter = FakeLMStudio(config)
     from studiolink.service import StudioLinkService
 
     service = StudioLinkService(config=config, lmstudio=adapter)

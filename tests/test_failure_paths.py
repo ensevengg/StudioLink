@@ -6,13 +6,22 @@ import errno
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
-from conftest import DIGEST_A, upsert, write_blob, write_manifest
+from conftest import (
+    DIGEST_A,
+    DIGEST_B,
+    make_sync_record,
+    upsert,
+    write_blob,
+    write_manifest,
+)
 from test_import_lifecycle import destination
 
 from studiolink.models import LinkMode
+from studiolink.service import StudioLinkService
 from studiolink.state import StateStore
 
 
@@ -44,8 +53,6 @@ def test_state_write_failure_can_recover_existing_copy(library, monkeypatch):
 
 
 def test_interrupted_atomic_state_write_preserves_old_json(tmp_path, monkeypatch):
-    from conftest import make_sync_record
-
     state = StateStore(tmp_path / "state.json")
     upsert(state, make_sync_record("old:1"))
     old = state.path.read_bytes()
@@ -95,10 +102,6 @@ with StateStore(Path(sys.argv[1])).lock():
 
 @pytest.mark.parametrize("mode", list(LinkMode))
 def test_real_cross_filesystem_import(make_config, fake_lmstudio, tmp_path, mode):
-    import tempfile
-
-    from studiolink.service import StudioLinkService
-
     if (
         not Path("/dev/shm").is_dir()
         or Path("/dev/shm").stat().st_dev == tmp_path.stat().st_dev
@@ -168,8 +171,6 @@ def test_unavailable_lmstudio_directory_preserves_aliases_and_state(library):
 
 
 def test_repull_preserves_untracked_symbolic_dependency(library):
-    from conftest import DIGEST_B
-
     config, service, _, _, _ = library
     service.sync(sync_all=True, link_mode=LinkMode.SYMBOLIC_LINK)
     alias = config.import_staging_dir / service.scan()[0].import_filename
