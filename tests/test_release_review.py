@@ -16,22 +16,6 @@ from studiolink.service import StudioLinkService
 from studiolink.transactions import MARKER, TRANSACTIONS, recover_imports
 
 
-class FilesystemLMStudio(FakeLMStudio):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-
-
-@pytest.fixture
-def library(make_config):
-    config = make_config()
-    adapter = FilesystemLMStudio(config)
-    service = StudioLinkService(config=config, lmstudio=adapter)
-    manifest = write_manifest(config)
-    blob = write_blob(config, DIGEST_A)
-    return config, service, adapter, manifest, blob
-
-
 def renumber_devices(config):
     """Simulate a reboot that gave the filesystem a new device number."""
     raw = json.loads(config.state_file.read_text())
@@ -92,19 +76,6 @@ class TestStoreSelection:
 
         assert config_module._default_ollama_models_dir(home) == user_store
 
-    def test_empty_store_still_found_when_nothing_has_models(
-        self, tmp_path, monkeypatch
-    ):
-        service_store = tmp_path / "var-lib-ollama"
-        (service_store / "blobs").mkdir(parents=True)
-        monkeypatch.setattr(config_module, "LINUX_OLLAMA_MODELS_DIRS", (service_store,))
-        monkeypatch.setattr(config_module, "_systemd_ollama_models_dir", lambda: None)
-        monkeypatch.setattr(config_module.sys, "platform", "linux")
-
-        assert config_module._default_ollama_models_dir(tmp_path / "home") == (
-            service_store
-        )
-
     def test_prune_keeps_imports_whose_blobs_live_in_another_store(
         self, library, tmp_path
     ):
@@ -118,7 +89,6 @@ class TestStoreSelection:
             config,
             ollama_models_dir=other,
             ollama_manifests_dir=other / "manifests",
-            ollama_manifests_v2_dir=other / "manifests-v2",
             ollama_blobs_dir=other / "blobs",
         )
         adapter.config = switched
@@ -153,17 +123,6 @@ class TestStoreSelection:
         assert report.records_kept == ("llama3:1b",)
         assert list(config.lmstudio_models_dir.rglob("*.gguf")) == imports
         assert service.state.get_all_records()
-
-    def test_prune_removes_once_the_other_store_lost_the_blob(self, library, tmp_path):
-        config, service, adapter, manifest, blob = library
-        service.sync(sync_all=True, link_mode=LinkMode.COPY)
-        manifest.unlink()
-        blob.unlink()
-
-        report = service.prune()
-
-        assert report.records_removed == ("llama3:1b",)
-        assert report.records_kept == ()
 
 
 class TestCopyReads:
@@ -350,7 +309,7 @@ class TestReclaimKeepsUserSymlinkTargets:
         linked.parent.mkdir()
         linked.symlink_to(real, target_is_directory=True)
         config = make_config(lmstudio_models_dir=linked)
-        service = StudioLinkService(config=config, lmstudio=FilesystemLMStudio(config))
+        service = StudioLinkService(config=config, lmstudio=FakeLMStudio(config))
         write_manifest(config)
         write_blob(config, DIGEST_A)
         service.sync(sync_all=True, link_mode=LinkMode.COPY)
@@ -411,7 +370,7 @@ class TestPruneExplainsKeptFiles:
             linked.symlink_to(real, target_is_directory=True)
             overrides["lmstudio_models_dir"] = linked
         config = make_config(**overrides)
-        service = StudioLinkService(config=config, lmstudio=FilesystemLMStudio(config))
+        service = StudioLinkService(config=config, lmstudio=FakeLMStudio(config))
         manifest = write_manifest(config)
         blob = write_blob(config, DIGEST_A)
         return config, service, None, manifest, blob

@@ -8,9 +8,12 @@ import pytest
 from conftest import (
     DIGEST_A,
     DIGEST_B,
+    PROJECTOR_DIGEST,
     blob_filename,
     make_ollama_model,
+    upsert,
     write_blob,
+    write_bundle,
     write_manifest,
 )
 
@@ -19,21 +22,15 @@ from studiolink.lmstudio_adapter import LMStudioError
 from studiolink.models import (
     ArtifactRole,
     ImportMode,
-    ImportResult,
     LinkMode,
-    ModelReadiness,
 )
 from studiolink.ollama_adapter import OllamaAdapter
 from studiolink.state import StateStore
-from studiolink.syncer import (
-    _ensure_import_alias,
-    _format_import_message,
-    same_file,
-)
+from studiolink.syncer import _ensure_import_alias, same_file
 
 
 def scan_models(config):
-    return OllamaAdapter(config).scan_models()
+    return OllamaAdapter(config).scan_report().models
 
 
 def sync_kwargs(**overrides):
@@ -61,24 +58,12 @@ class TestHappyPath:
         assert same_file(alias, model.blob_path)
         assert fake.calls[0]["source_path"] == str(alias)
         assert fake.calls[0]["user_repo"] == model.user_repo
-        record = StateStore(config.state_file).get_record("llama3:1b")
-        assert record is not None and record.digest == DIGEST_A
-        assert record.import_alias_path == alias
-        assert record.imported_model_path == (
+        record = StateStore(config.state_file).get_all_records().get("llama3:1b")
+        assert record is not None and record.primary_artifact.digest == DIGEST_A
+        assert record.primary_artifact.import_alias_path == alias
+        assert record.primary_artifact.imported_model_path == (
             config.lmstudio_models_dir / model.user_repo / model.import_filename
         )
-
-    def test_second_sync_skips(self, make_syncer):
-        syncer, config, fake = make_syncer()
-        write_manifest(config, digest=DIGEST_A)
-        write_blob(config, DIGEST_A)
-
-        first = syncer.sync(scan_models(config), **sync_kwargs())
-        second = syncer.sync(scan_models(config), **sync_kwargs())
-
-        assert first[0].status == "synced"
-        assert second[0].status == "skipped"
-        assert len(fake.calls) == 1
 
     def test_direct_mode_imports_blob_path_without_alias(self, make_syncer):
         syncer, config, fake = make_syncer()
@@ -92,7 +77,7 @@ class TestHappyPath:
         assert fake.calls[0]["source_path"] == str(model.blob_path)
         assert not config.import_staging_dir.exists()
         # LM Studio only lists files with this extension.
-        target = results[0].record.imported_model_path
+        target = results[0].record.primary_artifact.imported_model_path
         assert target.name == f"{model.blob_path.name}.gguf"
         assert target.samefile(model.blob_path)
         assert len(fake.list_models()) == 1
@@ -107,12 +92,12 @@ class TestHappyPath:
         write_blob(config, DIGEST_A)
         model = scan_models(config)[0]
         syncer.sync([model], **sync_kwargs(import_mode=ImportMode.DIRECT))
-        record = syncer.state.get_record("llama3:1b")
+        record = syncer.state.get_all_records().get("llama3:1b")
         (artifact,) = record.artifacts
         old = artifact.imported_model_path.with_suffix("")
         artifact.imported_model_path.rename(old)
         artifact = replace(artifact, imported_model_path=old)
-        syncer.state.upsert(replace(record, artifacts=(artifact,)))
+        upsert(syncer.state, replace(record, artifacts=(artifact,)))
         assert fake.list_models() == ()
 
         result = syncer.sync([model], **sync_kwargs(import_mode=retry))[0]
@@ -126,25 +111,7 @@ class TestHappyPath:
 class TestProjectorBundle:
     def test_sync_imports_model_and_projector_into_one_repository(self, make_syncer):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
         model = scan_models(config)[0]
 
         result = syncer.sync([model], **sync_kwargs())[0]
@@ -156,7 +123,9 @@ class TestProjectorBundle:
             model.artifact_import_filename(model.artifacts[1])
         )
         assert "/mmproj-" in fake.calls[1]["source_path"].replace("\\", "/")
-        record = StateStore(config.state_file).get_record(model.canonical_name)
+        record = (
+            StateStore(config.state_file).get_all_records().get(model.canonical_name)
+        )
         assert record is not None
         assert [artifact.role for artifact in record.artifacts] == [
             ArtifactRole.MODEL,
@@ -170,25 +139,7 @@ class TestProjectorBundle:
 
     def test_waits_for_lm_studio_to_index_projector(self, make_syncer, monkeypatch):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
         model = scan_models(config)[0]
         real_list = fake.list_models
         calls = 0
@@ -208,25 +159,7 @@ class TestProjectorBundle:
 
     def test_resync_rechecks_projector_inventory(self, make_syncer, monkeypatch):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
         model = scan_models(config)[0]
         assert syncer.sync([model], **sync_kwargs())[0].status == "synced"
         fake.inventory_override = ()
@@ -239,29 +172,11 @@ class TestProjectorBundle:
 
     def test_inventory_failure_is_reported_for_model(self, make_syncer, monkeypatch):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
         model = scan_models(config)[0]
 
         def fail_inventory():
-            raise LMStudioError("inventory unavailable", ["lms"], 1, "boom")
+            raise LMStudioError("inventory unavailable")
 
         monkeypatch.setattr(fake, "list_models", fail_inventory)
 
@@ -269,31 +184,15 @@ class TestProjectorBundle:
 
         assert result.status == "error"
         assert "inventory unavailable" in result.message
-        record = StateStore(config.state_file).get_record(model.canonical_name)
+        record = (
+            StateStore(config.state_file).get_all_records().get(model.canonical_name)
+        )
         assert record is not None
         assert record.vision_confirmed is False
 
     def test_projector_failure_saves_progress_and_retry_resumes(self, make_syncer):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
         model = scan_models(config)[0]
         projector_alias = config.import_staging_dir / model.artifact_import_filename(
             model.artifacts[1]
@@ -303,7 +202,9 @@ class TestProjectorBundle:
         first = syncer.sync([model], **sync_kwargs())[0]
 
         assert first.status == "error"
-        partial = StateStore(config.state_file).get_record(model.canonical_name)
+        partial = (
+            StateStore(config.state_file).get_all_records().get(model.canonical_name)
+        )
         assert partial is not None
         assert [artifact.role for artifact in partial.artifacts] == [ArtifactRole.MODEL]
 
@@ -313,29 +214,15 @@ class TestProjectorBundle:
         assert second.status == "synced"
         assert len(fake.calls) == 3
         assert fake.calls[-1]["source_path"] == str(projector_alias)
-        complete = StateStore(config.state_file).get_record(model.canonical_name)
+        complete = (
+            StateStore(config.state_file).get_all_records().get(model.canonical_name)
+        )
         assert complete is not None and len(complete.artifacts) == 2
         assert complete.vision_confirmed is True
 
     def test_missing_projector_prevents_every_import(self, make_syncer):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
+        write_bundle(config, blobs=False)
         write_blob(config, DIGEST_A)
         model = scan_models(config)[0]
 
@@ -347,25 +234,7 @@ class TestProjectorBundle:
 
     def test_direct_mode_rejects_projector_bundle(self, make_syncer):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_manifest(
-            config,
-            repository="llava",
-            content={
-                "layers": [
-                    {
-                        "mediaType": "application/vnd.ollama.image.model",
-                        "digest": DIGEST_A,
-                    },
-                    {
-                        "mediaType": "application/vnd.ollama.image.projector",
-                        "digest": projector_digest,
-                    },
-                ]
-            },
-        )
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
 
         result = syncer.sync(
             scan_models(config),
@@ -381,7 +250,7 @@ class TestCrossVolumeCopy:
     def test_copy_stages_on_ollama_volume_not_state_volume(
         self, make_syncer, monkeypatch
     ):
-        syncer, config, _ = make_syncer()
+        syncer, config, fake = make_syncer()
         write_manifest(config, digest=DIGEST_A)
         write_blob(config, DIGEST_A)
         model = scan_models(config)[0]
@@ -398,7 +267,9 @@ class TestCrossVolumeCopy:
 
         assert results[0].status == "synced"
         assert results[0].record is not None
-        assert results[0].record.imported_model_path.is_file()
+        assert results[0].record.primary_artifact.imported_model_path.is_file()
+        beside_blobs = config.ollama_models_dir / ".studiolink-imports"
+        assert Path(fake.calls[0]["source_path"]).parent == beside_blobs
         assert not (config.import_staging_dir / model.import_filename).exists()
 
     def test_copy_removes_reused_temporary_alias(self, make_syncer):
@@ -477,7 +348,7 @@ class TestHardLinksUnavailable:
         result = syncer.sync([model], **sync_kwargs(link_mode=LinkMode.COPY))[0]
 
         assert result.status == "synced", result.message
-        target = result.record.imported_model_path
+        target = result.record.primary_artifact.imported_model_path
         assert target.is_file() and not target.is_symlink()
         assert not same_file(target, model.blob_path)
         assert not beside_blobs.exists()
@@ -498,7 +369,10 @@ class TestHardLinksUnavailable:
         assert result.status == "skipped"
         assert len(fake.calls) == calls
         assert (
-            StateStore(config.state_file).get_record(models[0].canonical_name).link_mode
+            StateStore(config.state_file)
+            .get_all_records()
+            .get(models[0].canonical_name)
+            .link_mode
             is LinkMode.SYMBOLIC_LINK
         )
 
@@ -541,18 +415,6 @@ class TestDryRun:
         assert not (config.import_staging_dir / model.import_filename).exists()
         assert StateStore(config.state_file).get_all_records() == {}
 
-    def test_dry_run_does_not_need_working_lms(self, make_syncer):
-        syncer, config, fake = make_syncer()
-        write_manifest(config, digest=DIGEST_A)
-        write_blob(config, DIGEST_A)
-        model = scan_models(config)[0]
-        fake.fail_for = {str(config.import_staging_dir / model.import_filename)}
-
-        results = syncer.sync([model], **sync_kwargs(dry_run=True))
-
-        assert results[0].status == "dry-run"
-        assert not (config.import_staging_dir / model.import_filename).exists()
-
 
 class TestFailureIsolation:
     def test_one_failure_does_not_abort_batch(self, make_syncer):
@@ -577,18 +439,6 @@ class TestFailureIsolation:
         records = StateStore(config.state_file).get_all_records()
         assert set(records) == {"mistral:7b"}
 
-    def test_timeout_is_isolated_per_model(self, make_syncer):
-        syncer, config, fake = make_syncer()
-        write_manifest(config, digest=DIGEST_A)
-        write_blob(config, DIGEST_A)
-        model = scan_models(config)[0]
-        fake.timeout_for = {str(config.import_staging_dir / model.import_filename)}
-
-        results = syncer.sync([model], **sync_kwargs())
-
-        assert results[0].status == "error"
-        assert "timed out" in results[0].message
-
 
 class TestAliasReuse:
     def test_repull_relinks_alias_to_new_blob(self, make_syncer):
@@ -600,14 +450,20 @@ class TestAliasReuse:
 
         first = syncer.sync(scan_models(config), **sync_kwargs())
         assert first[0].status == "synced"
-        alias_a = config.import_staging_dir / first[0].record.import_alias_path.name
+        alias_a = (
+            config.import_staging_dir
+            / first[0].record.primary_artifact.import_alias_path.name
+        )
         assert same_file(alias_a, blob_a)
 
         # Ollama re-pulls the same tag with new content.
         write_manifest(config, repository="llama3", tag="1b", digest=DIGEST_B)
         blob_b = write_blob(config, DIGEST_B)
         model = scan_models(config)[0]
-        assert model.import_filename != first[0].record.import_alias_path.name
+        assert (
+            model.import_filename
+            != first[0].record.primary_artifact.import_alias_path.name
+        )
 
         second = syncer.sync([model], **sync_kwargs())
 
@@ -627,7 +483,9 @@ class TestAliasReuse:
         alias = config.import_staging_dir / model.import_filename
         alias.write_bytes(b"not a hard link to the blob")
 
-        alias_path, created = _ensure_import_alias(model, config.import_staging_dir)
+        alias_path, created = _ensure_import_alias(
+            model, config.import_staging_dir, LinkMode.HARD_LINK, model.artifacts[0]
+        )
 
         assert created is True
         assert alias_path == alias
@@ -643,45 +501,16 @@ class TestAliasReuse:
         alias = config.import_staging_dir / model.import_filename
         os.link(model.blob_path, alias)
 
-        alias_path, created = _ensure_import_alias(model, config.import_staging_dir)
+        alias_path, created = _ensure_import_alias(
+            model, config.import_staging_dir, LinkMode.HARD_LINK, model.artifacts[0]
+        )
 
         assert created is False
         assert alias_path == alias
 
-    def test_missing_blob_raises(self, make_config):
-        config = make_config()
-        model = make_ollama_model(blob_path=None)
-        try:
-            _ensure_import_alias(model, config.import_staging_dir)
-        except RuntimeError as exc:
-            assert "No blob path" in str(exc)
-        else:
-            raise AssertionError("expected RuntimeError")
-
-
-class TestImportMessage:
-    def test_uses_last_output_line(self):
-        result = ImportResult(
-            command=("lms",),
-            stdout="Importing...\nCopied 3 files",
-            stderr="",
-            return_code=0,
-        )
-        assert _format_import_message(result) == "Copied 3 files"
-
-    def test_falls_back_to_stderr(self):
-        result = ImportResult(
-            command=("lms",), stdout="", stderr="warned", return_code=0
-        )
-        assert _format_import_message(result) == "warned"
-
-    def test_default_message(self):
-        result = ImportResult(command=("lms",), stdout="", stderr="", return_code=0)
-        assert _format_import_message(result) == "imported successfully"
-
 
 class TestStateDurability:
-    def test_record_saved_after_each_model(self, make_syncer):
+    def test_record_saved_after_each_model(self, make_syncer, monkeypatch):
         # A crash mid-batch must not lose already-imported models.
         syncer, config, fake = make_syncer()
         write_manifest(config, repository="llama3", tag="1b", digest=DIGEST_A)
@@ -689,26 +518,18 @@ class TestStateDurability:
         write_manifest(config, repository="mistral", tag="7b", digest=DIGEST_B)
         write_blob(config, DIGEST_B)
         models = {m.canonical_name: m for m in scan_models(config)}
-        fake.fail_for = {
-            str(config.import_staging_dir / models["llama3:1b"].import_filename)
-        }
+        real_import = fake.import_model
 
-        syncer.sync([models["llama3:1b"], models["mistral:7b"]], **sync_kwargs())
+        def crash_on_second_import(source_path, **kwargs):
+            if fake.calls:
+                raise KeyboardInterrupt
+            return real_import(source_path, **kwargs)
 
-        # Even though the batch "failed" on model 1, model 2's record persisted
-        # after its own import.
-        assert set(StateStore(config.state_file).get_all_records()) == {"mistral:7b"}
+        monkeypatch.setattr(fake, "import_model", crash_on_second_import)
+        with pytest.raises(KeyboardInterrupt):
+            syncer.sync([models["llama3:1b"], models["mistral:7b"]], **sync_kwargs())
 
-
-class TestReadinessOfSyncedModels:
-    def test_sync_result_carries_model(self, make_syncer):
-        syncer, config, _ = make_syncer()
-        write_manifest(config, digest=DIGEST_A)
-        write_blob(config, DIGEST_A)
-        model = scan_models(config)[0]
-        results = syncer.sync([model], **sync_kwargs())
-        assert results[0].model is model
-        assert results[0].model.readiness is ModelReadiness.READY
+        assert set(StateStore(config.state_file).get_all_records()) == {"llama3:1b"}
 
 
 def test_failed_alias_replacement_preserves_previous_link(make_syncer, monkeypatch):
@@ -716,7 +537,9 @@ def test_failed_alias_replacement_preserves_previous_link(make_syncer, monkeypat
     write_manifest(config)
     blob = write_blob(config, DIGEST_A)
     model = scan_models(config)[0]
-    alias, _ = _ensure_import_alias(model, config.import_staging_dir)
+    alias, _ = _ensure_import_alias(
+        model, config.import_staging_dir, LinkMode.HARD_LINK, model.artifacts[0]
+    )
     old_inode = alias.stat().st_ino
     blob.unlink()
     write_blob(config, DIGEST_A)
@@ -801,28 +624,12 @@ class TestAliasFilesystemErrors:
         assert same_file(left, left) is False
 
 
-def write_bundle(config, model_digest, projector_digest, *, model_first, tag="1b"):
-    layers = [
-        {"mediaType": "application/vnd.ollama.image.model", "digest": model_digest},
-        {
-            "mediaType": "application/vnd.ollama.image.projector",
-            "digest": projector_digest,
-        },
-    ]
-    if not model_first:
-        layers.reverse()
-    write_manifest(config, repository="llava", tag=tag, content={"layers": layers})
-
-
 class TestProjectorFirstManifests:
     def test_projector_first_manifest_imports_model_first(self, make_syncer):
         # Regression: a partial record persisted before the model artifact
         # made primary_artifact raise StopIteration and abort the batch.
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_bundle(config, DIGEST_A, projector_digest, model_first=False)
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config, model_first=False)
         model = scan_models(config)[0]
 
         result = syncer.sync([model], **sync_kwargs())[0]
@@ -832,7 +639,9 @@ class TestProjectorFirstManifests:
             model.import_user_repo
         ] * 2
         assert fake.calls[0]["source_path"].endswith(model.import_filename)
-        record = StateStore(config.state_file).get_record(model.canonical_name)
+        record = (
+            StateStore(config.state_file).get_all_records().get(model.canonical_name)
+        )
         assert record is not None
         assert [artifact.role for artifact in record.artifacts] == [
             ArtifactRole.MODEL,
@@ -841,11 +650,8 @@ class TestProjectorFirstManifests:
 
     def test_failed_model_import_in_projector_first_batch_continues(self, make_syncer):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_bundle(config, DIGEST_A, projector_digest, model_first=False)
+        write_bundle(config, model_first=False)
         write_manifest(config, repository="mistral", tag="7b", digest=DIGEST_B)
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
         write_blob(config, DIGEST_B)
         models = {m.canonical_name: m for m in scan_models(config)}
         fake.fail_for = {
@@ -869,15 +675,11 @@ class TestBundleCoLocation:
 
     def test_changed_model_digest_reimports_whole_bundle(self, make_syncer):
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_bundle(config, DIGEST_A, projector_digest, model_first=True)
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
         model = scan_models(config)[0]
         assert syncer.sync([model], **sync_kwargs())[0].status == "synced"
 
-        write_blob(config, DIGEST_B)
-        write_bundle(config, DIGEST_B, projector_digest, model_first=True)
+        write_bundle(config, DIGEST_B)
         model = scan_models(config)[0]
 
         result = syncer.sync([model], **sync_kwargs())[0]
@@ -885,7 +687,7 @@ class TestBundleCoLocation:
         assert result.status == "synced"
         new_repo = model.import_user_repo
         assert [call["user_repo"] for call in fake.calls[2:]] == [new_repo, new_repo]
-        record = StateStore(config.state_file).get_record("llava:1b")
+        record = StateStore(config.state_file).get_all_records().get("llava:1b")
         assert record is not None
         assert all(
             artifact.imported_model_path is not None
@@ -898,16 +700,11 @@ class TestBundleCoLocation:
         # The dangerous direction: the unchanged model must move to the new
         # bundle directory too, and vision must be confirmed against it.
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_bundle(config, DIGEST_A, projector_digest, model_first=True)
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
         model = scan_models(config)[0]
         assert syncer.sync([model], **sync_kwargs())[0].status == "synced"
 
-        new_projector = "sha256:" + "d" * 64
-        write_blob(config, new_projector)
-        write_bundle(config, DIGEST_A, new_projector, model_first=True)
+        write_bundle(config, projector_digest="sha256:" + "d" * 64)
         model = scan_models(config)[0]
 
         result = syncer.sync([model], **sync_kwargs())[0]
@@ -918,7 +715,7 @@ class TestBundleCoLocation:
         assert fake.calls[3]["source_path"].endswith(
             model.artifact_import_filename(model.artifacts[1])
         )
-        record = StateStore(config.state_file).get_record("llava:1b")
+        record = StateStore(config.state_file).get_all_records().get("llava:1b")
         assert record is not None
         assert all(
             artifact.imported_model_path is not None
@@ -931,13 +728,10 @@ class TestBundleCoLocation:
         # An intact LM Studio import needs nothing from Ollama; "already
         # synced" must win over the stale check for bundles too.
         syncer, config, fake = make_syncer()
-        projector_digest = "sha256:" + "c" * 64
-        write_bundle(config, DIGEST_A, projector_digest, model_first=True)
-        write_blob(config, DIGEST_A)
-        write_blob(config, projector_digest)
+        write_bundle(config)
         model = scan_models(config)[0]
         assert syncer.sync([model], **sync_kwargs())[0].status == "synced"
-        (config.ollama_blobs_dir / blob_filename(projector_digest)).unlink()
+        (config.ollama_blobs_dir / blob_filename(PROJECTOR_DIGEST)).unlink()
 
         result = syncer.sync([model], **sync_kwargs())[0]
 
@@ -948,14 +742,11 @@ class TestBundleCoLocation:
 class TestBundleLifecycle:
     """Verified imports, reclamation and copy reuse apply to every artifact."""
 
-    PROJECTOR = "sha256:" + "c" * 64
     NEW_PROJECTOR = "sha256:" + "d" * 64
 
     def synced_bundle(self, make_syncer, **kwargs):
         syncer, config, fake = make_syncer()
-        write_bundle(config, DIGEST_A, self.PROJECTOR, model_first=True)
-        write_blob(config, DIGEST_A)
-        write_blob(config, self.PROJECTOR)
+        write_bundle(config)
         first = syncer.sync(scan_models(config), **sync_kwargs(**kwargs))[0]
         assert first.status == "synced"
         assert first.record is not None
@@ -963,9 +754,8 @@ class TestBundleLifecycle:
 
     def test_repull_reclaims_previous_bundle(self, make_syncer):
         syncer, config, _, old = self.synced_bundle(make_syncer)
-        old_projector_blob = config.ollama_blobs_dir / blob_filename(self.PROJECTOR)
-        write_blob(config, self.NEW_PROJECTOR)
-        write_bundle(config, DIGEST_A, self.NEW_PROJECTOR, model_first=True)
+        old_projector_blob = config.ollama_blobs_dir / blob_filename(PROJECTOR_DIGEST)
+        write_bundle(config, projector_digest=self.NEW_PROJECTOR)
 
         result = syncer.sync(scan_models(config), **sync_kwargs())[0]
 
@@ -979,8 +769,7 @@ class TestBundleLifecycle:
 
     def test_failed_repull_keeps_previous_bundle_tracked(self, make_syncer):
         syncer, config, fake, old = self.synced_bundle(make_syncer)
-        write_blob(config, self.NEW_PROJECTOR)
-        write_bundle(config, DIGEST_A, self.NEW_PROJECTOR, model_first=True)
+        write_bundle(config, projector_digest=self.NEW_PROJECTOR)
         model = scan_models(config)[0]
         new_alias = config.import_staging_dir / model.artifact_import_filename(
             model.artifacts[1]
@@ -990,7 +779,7 @@ class TestBundleLifecycle:
         failed = syncer.sync([model], **sync_kwargs())[0]
 
         assert failed.status == "error"
-        assert StateStore(config.state_file).get_record("llava:1b") == old
+        assert StateStore(config.state_file).get_all_records().get("llava:1b") == old
         assert all(
             artifact.imported_model_path is not None
             and artifact.imported_model_path.is_file()
@@ -1013,7 +802,7 @@ class TestBundleLifecycle:
         syncer, config, fake, first = self.synced_bundle(
             make_syncer, link_mode=LinkMode.COPY
         )
-        write_bundle(config, DIGEST_A, self.PROJECTOR, model_first=True, tag="2b")
+        write_bundle(config, tag="2b")
         second_model = next(model for model in scan_models(config) if model.tag == "2b")
 
         second = syncer.sync([second_model], **sync_kwargs(link_mode=LinkMode.COPY))[0]

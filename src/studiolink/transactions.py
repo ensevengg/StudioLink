@@ -13,20 +13,20 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from studiolink.files import TRANSACTIONS
 from studiolink.models import PruneResult
 from studiolink.state import StateStore
 
 logger = logging.getLogger("studiolink")
 
-TRANSACTIONS = ".studiolink-transactions"
-# errno values meaning "this filesystem cannot hard-link"; Windows reports
-# ERROR_INVALID_FUNCTION (1) or ERROR_NOT_SUPPORTED (50) through winerror.
+# errno values meaning "cannot hard-link here" (EPERM: also fs.protected_hardlinks);
+# Windows reports ERROR_INVALID_FUNCTION (1) or ERROR_NOT_SUPPORTED (50) via winerror.
 _NO_HARDLINK_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
 _NO_HARDLINK_WINERRORS = frozenset({1, 50})
 
 
 def hardlinks_unsupported(exc: OSError) -> bool:
-    """Whether ``os.link`` failed because the filesystem cannot hard-link."""
+    """Whether ``os.link`` failed because hard links are unsupported or not permitted here."""
     return (
         exc.errno in _NO_HARDLINK_ERRNOS
         or getattr(exc, "winerror", None) in _NO_HARDLINK_WINERRORS
@@ -66,41 +66,47 @@ def _remove_empty(work: Path) -> None:
         )
 
 
+def _imports(models: Path) -> list[Path]:
+    """Transaction directories under the models root, never through a symlink."""
+    root = _root(models)
+    if not root.exists():
+        return []
+    return [
+        work
+        for work in root.iterdir()
+        if not work.is_symlink() and work.is_dir() and work.name.startswith("import-")
+    ]
+
+
 def leftover_transactions(models: Path) -> list[Path]:
     """Transaction directories that recovery could not clean up."""
     try:
-        root = _root(models)
-        if not root.is_dir():
-            return []
-        return sorted(
-            work
-            for work in root.iterdir()
-            if work.is_dir()
-            and not work.is_symlink()
-            and work.name.startswith("import-")
-            and not (work / MARKER).exists()
-            and any(entry.name != "lock.json.lock" for entry in work.iterdir())
-        )
+        return sorted(work for work in _imports(models) if not _recoverable(work))
     except (OSError, RuntimeError):
-        return []
+        return [models / TRANSACTIONS]
+
+
+def _recoverable(work: Path) -> bool:
+    """Whether recovery can clean ``work`` up, or it holds nothing to report."""
+    try:
+        if not any(entry.name != "lock.json.lock" for entry in work.iterdir()):
+            return True
+        payload = json.loads((work / MARKER).read_text(encoding="utf-8"))
+        return isinstance(payload, dict) and os.access(work, os.W_OK | os.X_OK)
+    except (OSError, ValueError):
+        return False
 
 
 def recover_imports(models: Path, *, dry_run: bool = False) -> tuple[PruneResult, ...]:
-    root = _root(models)
-    if not root.exists():
-        return ()
     results: list[PruneResult] = []
-    for work in root.iterdir():
-        if (
-            work.is_symlink()
-            or not work.is_dir()
-            or not work.name.startswith("import-")
-        ):
-            continue
+    for work in _imports(models):
         marker = work / MARKER
         try:
             payload = json.loads(marker.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            logger.warning("Skipping interrupted import %s: %s", work, exc)
             continue
         filename = payload.get("filename") if isinstance(payload, dict) else None
         if (
@@ -131,6 +137,10 @@ def recover_imports(models: Path, *, dry_run: bool = False) -> tuple[PruneResult
                     )
         except RuntimeError:
             # Another process may still be importing into this directory.
+            continue
+        except OSError as exc:
+            # One bad directory must not stop every other import.
+            logger.warning("Could not clean up interrupted import %s: %s", work, exc)
             continue
         if not dry_run:
             _remove_empty(work)
@@ -170,7 +180,6 @@ def publish_import(staged: Path, target: Path) -> None:
             if not hardlinks_unsupported(exc):
                 raise
             _rename_without_overwrite(staged, target)
-    staged.unlink(missing_ok=True)
 
 
 def _rename_without_overwrite(source: Path, target: Path) -> None:

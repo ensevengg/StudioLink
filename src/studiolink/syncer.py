@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import logging
 import os
-import subprocess
 import tempfile
 import time
 from collections import Counter
@@ -14,24 +13,24 @@ from pathlib import Path
 from studiolink.config import StudioLinkConfig
 from studiolink.files import (
     IN_USE,
+    SymlinkReferences,
     artifact_destination,
     clone_or_copy,
     destination_path,
     explain,
     healthy_destination,
     identity,
+    is_synced,
     matches_identity,
     open_elsewhere,
     owns_destination,
     remove_import,
     same_file,
-    symlink_references,
 )
 from studiolink.lmstudio_adapter import LMStudioError
 from studiolink.models import (
     ArtifactRole,
     ImportMode,
-    ImportResult,
     LinkMode,
     LMStudioModel,
     ModelReadiness,
@@ -40,8 +39,6 @@ from studiolink.models import (
     SyncedArtifact,
     SyncRecord,
     SyncResult,
-    is_synced,
-    model_artifacts,
 )
 from studiolink.ports import LMStudioPort
 from studiolink.state import StateStore
@@ -86,13 +83,6 @@ class Syncer:
         *,
         keep_existing_mode: bool = False,
     ) -> list[SyncResult]:
-        logger.debug(
-            "Syncing %d model(s): link_mode=%s, import_mode=%s, dry_run=%s",
-            len(models),
-            link_mode,
-            import_mode,
-            dry_run,
-        )
         with self.state.lock():
             return self._sync_locked(
                 models, link_mode, import_mode, dry_run, keep_existing_mode
@@ -104,7 +94,7 @@ class Syncer:
         link_mode: LinkMode,
         import_mode: ImportMode,
         dry_run: bool,
-        keep_existing_mode: bool = False,
+        keep_existing_mode: bool,
     ) -> list[SyncResult]:
         self._forget_inventory()
         if not dry_run:
@@ -200,7 +190,7 @@ class Syncer:
         import_mode: ImportMode,
         dry_run: bool,
         *,
-        synced: bool | None = None,
+        synced: bool,
         defer: bool = False,
     ) -> SyncResult:
         logger.debug(
@@ -208,13 +198,9 @@ class Syncer:
             model.canonical_name,
             model.readiness,
         )
-        root = self.config.lmstudio_models_dir
         existing = records.get(model.canonical_name)
-        sources = model_artifacts(model)
-        if synced is None:
-            synced = existing is not None and is_synced(model, existing, root)
+        sources = model.artifacts
         if existing is not None and synced and existing.link_mode is link_mode:
-            logger.debug("Model %s is already synced, skipping", model.canonical_name)
             verified = self._verified_record(existing, sources)
             message = "imported file verified; already synced"
             if len(sources) == 1 or dry_run:
@@ -225,7 +211,6 @@ class Syncer:
             # sync, so a bundle is only skipped after its inventory is rechecked.
             return self._confirm_bundle(model, verified, "skipped", message)
         if model.readiness is ModelReadiness.STALE:
-            logger.debug("Model %s has a missing artifact", model.canonical_name)
             return SyncResult(
                 model=model,
                 status="error",
@@ -252,19 +237,10 @@ class Syncer:
                 ),
             )
         if dry_run:
-            try:
-                targets = ", ".join(
-                    str(
-                        destination_path(
-                            root,
-                            model.import_user_repo,
-                            _import_name(model, artifact, import_mode),
-                        )
-                    )
-                    for artifact in sources
-                )
-            except ValueError as exc:
-                return SyncResult(model=model, status="error", message=str(exc))
+            targets = ", ".join(
+                str(self._destination(model, artifact, import_mode))
+                for artifact in sources
+            )
             return SyncResult(
                 model=model,
                 status="dry-run",
@@ -298,21 +274,14 @@ class Syncer:
         message = "imported successfully"
         for source in sources:
             try:
-                artifact, import_result = self._sync_artifact(
+                artifact, message = self._sync_artifact(
                     model, source, existing, records, link_mode, import_mode
                 )
-            except (
-                LMStudioError,
-                subprocess.TimeoutExpired,
-                OSError,
-                RuntimeError,
-                ValueError,
-            ) as exc:
+            except (LMStudioError, OSError, RuntimeError, ValueError) as exc:
                 return self._partial_result(
                     model, existing, completed, link_mode, explain(exc)
                 )
             completed.append(artifact)
-            message = _format_import_message(import_result)
 
         record = self._make_record(model, completed, link_mode)
         if len(completed) == 1:
@@ -327,29 +296,21 @@ class Syncer:
                 model=model, status=PENDING, message=message, record=record
             )
         else:
-            # Confirm a bundle before reclaiming the one it replaces, so a
-            # bundle LM Studio rejects never costs the previous working one.
-            superseded = existing is not None and not (
-                self._targets(existing) <= self._targets(record)
-            )
             # Only unchanged, already-synced bundles share an inventory. This
             # path can reclaim files, so it lists afresh with its own retries.
             self._forget_inventory()
             result = self._confirm_bundle(model, record, "synced", message)
             if result.status == "error":
-                if superseded:
-                    # Keep the previous import tracked; a retry adopts the
-                    # new files without another copy.
-                    return replace(result, record=None)
-                return result
+                # Confirm a bundle before reclaiming the one it replaces, so a
+                # bundle LM Studio rejects never costs the previous working one.
+                return self._partial_result(
+                    model, existing, completed, link_mode, result.message
+                )
             record = result.record or record
         if existing is not None:
-            try:
-                self._reclaim(existing, record, records)
-            except (OSError, RuntimeError, ValueError) as exc:
-                # Keep the old record so its cleanup is retried; the new import
-                # is verified and will be adopted without another copy.
-                return SyncResult(model=model, status="error", message=explain(exc))
+            # A failure here keeps the old record so its cleanup is retried;
+            # the new import is verified and is adopted without another copy.
+            self._reclaim(existing, record, records)
         return result
 
     def _sync_artifact(
@@ -360,7 +321,7 @@ class Syncer:
         records: dict[str, SyncRecord],
         link_mode: LinkMode,
         import_mode: ImportMode,
-    ) -> tuple[SyncedArtifact, ImportResult]:
+    ) -> tuple[SyncedArtifact, str]:
         blob, digest = source.blob_path, source.digest
         if blob is None or digest is None:
             raise RuntimeError(f"{source.role.value} artifact is not importable")
@@ -380,8 +341,7 @@ class Syncer:
             )
 
         root = self.config.lmstudio_models_dir
-        filename = _import_name(model, source, import_mode)
-        target = destination_path(root, model.import_user_repo, filename)
+        target = self._destination(model, source, import_mode)
         prior = None
         if existing is not None:
             prior = next(
@@ -392,9 +352,8 @@ class Syncer:
                 ),
                 None,
             )
-        import_result = ImportResult(
-            command=(), stdout="existing import verified", stderr="", return_code=0
-        )
+        message = "existing import verified"
+        import_command = prior.import_command if prior is not None else ()
         target_artifact = (
             prior
             if existing is not None
@@ -429,29 +388,20 @@ class Syncer:
                     self._replace_destination(
                         alias_path, target, link_mode, blob, digest, records
                     )
-                    import_result = ImportResult(
-                        command=(),
-                        stdout=f"Replaced managed import: {target}",
-                        stderr="",
-                        return_code=0,
-                    )
+                    message = f"Replaced managed import: {target}"
                 elif link_mode is LinkMode.COPY and self._reuse_copy(
                     blob, digest, records, target
                 ):
-                    import_result = ImportResult(
-                        command=(),
-                        stdout="Reused existing copy of identical weights",
-                        stderr="",
-                        return_code=0,
-                    )
+                    message = "Reused existing copy of identical weights"
                 else:
                     import_result = self.lmstudio.import_model(
                         str(alias_path.absolute()),
                         user_repo=model.import_user_repo,
                         link_mode=link_mode,
-                        dry_run=False,
-                        filename=filename,
+                        filename=target.name,
                     )
+                    message = import_result.stdout
+                    import_command = import_result.command or import_command
                 if not healthy_destination(
                     target, blob, link_mode, compare_contents=False
                 ):
@@ -480,11 +430,10 @@ class Syncer:
             blob_path=blob,
             import_alias_path=alias_path,
             imported_model_path=target,
-            import_command=import_result.command
-            or (prior.import_command if prior is not None else ()),
+            import_command=import_command,
             imported_identity=identity(target),
         )
-        return artifact, import_result
+        return artifact, message
 
     def _verified_record(
         self, record: SyncRecord, sources: tuple[OllamaArtifact, ...]
@@ -539,7 +488,30 @@ class Syncer:
             # it stays tracked until a complete replacement can reclaim it.
             if existing is None or self._targets(existing) <= self._targets(partial):
                 record = partial
+            else:
+                record = self._with_replaced(existing, partial)
         return SyncResult(model=model, status="error", message=message, record=record)
+
+    def _with_replaced(self, existing: SyncRecord, partial: SyncRecord) -> SyncRecord:
+        """``existing``, knowing the files a half-finished conversion replaced.
+
+        Without their new identities, no later sync or prune would recognise
+        them as StudioLink's own.
+        """
+        root = self.config.lmstudio_models_dir
+        replaced = {
+            artifact_destination(partial, artifact, root): artifact
+            for artifact in partial.artifacts
+        }
+        artifacts = []
+        for old in existing.artifacts:
+            new = replaced.get(artifact_destination(existing, old, root), old)
+            if not new.import_alias_path.exists():
+                # Copy mode has already removed its alias; the old one is still
+                # there and needs a record to be cleaned up later.
+                new = replace(new, import_alias_path=old.import_alias_path)
+            artifacts.append(new)
+        return replace(existing, artifacts=tuple(artifacts))
 
     def _targets(self, record: SyncRecord) -> set[Path]:
         root = self.config.lmstudio_models_dir
@@ -576,12 +548,11 @@ class Syncer:
         root = self.config.lmstudio_models_dir
         staging = self.config.import_staging_dir
         keep = self._used_by_others(model.canonical_name, records)
-        for artifact in model_artifacts(model):
-            name = _import_name(model, artifact, import_mode)
-            keep.add(destination_path(root, model.import_user_repo, name))
-            keep.add(staging / name)
+        for artifact in model.artifacts:
+            target = self._destination(model, artifact, import_mode)
+            keep.update((target, staging / target.name))
         targets = self._targets(existing)
-        references = symlink_references(root, strict=False)
+        references = SymlinkReferences(root)
         return {
             path
             for path in paths - keep
@@ -608,24 +579,17 @@ class Syncer:
         try:
             confirmed = self._vision_bundle_is_indexed(record)
         except LMStudioError as exc:
-            return SyncResult(
-                model=model,
-                status="error",
-                message=str(exc),
-                record=replace(record, vision_confirmed=False),
-            )
-        if not confirmed:
-            return SyncResult(
-                model=model,
-                status="error",
-                message="LM Studio did not index the projector bundle as vision-capable",
-                record=replace(record, vision_confirmed=False),
-            )
+            confirmed, message = False, str(exc)
+        else:
+            if not confirmed:
+                message = (
+                    "LM Studio did not index the projector bundle as vision-capable"
+                )
         return SyncResult(
             model=model,
-            status=status,
+            status=status if confirmed else "error",
             message=message,
-            record=replace(record, vision_confirmed=True),
+            record=replace(record, vision_confirmed=confirmed),
         )
 
     def _vision_bundle_is_indexed(self, record: SyncRecord) -> bool:
@@ -697,6 +661,17 @@ class Syncer:
                 clone_or_copy(source, temporary)
             os.replace(temporary, target)
 
+    def _destination(
+        self, model: OllamaModel, artifact: OllamaArtifact, import_mode: ImportMode
+    ) -> Path:
+        """Where an artifact is imported; LM Studio only lists ``.gguf`` files."""
+        if import_mode is ImportMode.DIRECT and artifact.blob_path is not None:
+            name = f"{artifact.blob_path.name}.gguf"
+        else:
+            name = model.artifact_import_filename(artifact)
+        root = self.config.lmstudio_models_dir
+        return destination_path(root, model.import_user_repo, name)
+
     def _ensure_import_alias(
         self, model: OllamaModel, artifact: OllamaArtifact, link_mode: LinkMode
     ) -> tuple[Path, bool]:
@@ -736,27 +711,14 @@ def bundle_is_indexed(
     )
 
 
-def _import_name(
-    model: OllamaModel, artifact: OllamaArtifact, import_mode: ImportMode
-) -> str:
-    """The file name an artifact gets in LM Studio, which only lists ``.gguf``."""
-    if import_mode is ImportMode.DIRECT and artifact.blob_path is not None:
-        return f"{artifact.blob_path.name}.gguf"
-    return model.artifact_import_filename(artifact)
-
-
 def _ensure_import_alias(
     model: OllamaModel,
     staging_dir: Path,
-    link_mode: LinkMode = LinkMode.HARD_LINK,
-    artifact: OllamaArtifact | None = None,
+    link_mode: LinkMode,
+    artifact: OllamaArtifact,
 ) -> tuple[Path, bool]:
-    blob_path = artifact.blob_path if artifact is not None else model.blob_path
-    alias_path = staging_dir / (
-        model.artifact_import_filename(artifact)
-        if artifact is not None
-        else model.import_filename
-    )
+    blob_path = artifact.blob_path
+    alias_path = staging_dir / model.artifact_import_filename(artifact)
     if blob_path is None:
         raise RuntimeError(f"No blob path for model {model.canonical_name}")
     present = alias_path.exists() or alias_path.is_symlink()
@@ -799,11 +761,3 @@ def _ensure_import_alias(
     finally:
         if temporary != alias_path:
             temporary.unlink(missing_ok=True)
-
-
-def _format_import_message(result: ImportResult) -> str:
-    for stream in (result.stdout, result.stderr):
-        lines = [line.strip() for line in stream.splitlines() if line.strip()]
-        if lines:
-            return lines[-1]
-    return "imported successfully"

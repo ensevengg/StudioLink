@@ -3,26 +3,29 @@
 from __future__ import annotations
 
 import errno
+import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-from conftest import DIGEST_A, write_blob, write_manifest
+from conftest import DIGEST_A, use_lms_cli, write_blob, write_manifest
 
-import studiolink.lmstudio_adapter as adapter_module
 from studiolink.models import LinkMode
 from studiolink.service import StudioLinkService
+from studiolink.transactions import (
+    TRANSACTIONS,
+    import_transaction,
+    publish_import,
+    recover_imports,
+)
 
 
 @pytest.mark.parametrize("failure", ["disk-full", "timeout", "interrupt"])
 def test_partial_cli_copy_is_removed_and_retry_works(make_config, monkeypatch, failure):
     config = make_config()
-    monkeypatch.setattr(
-        adapter_module,
-        "lmstudio_models_directory",
-        lambda home: config.lmstudio_models_dir,
-    )
     service = StudioLinkService(config=config)
     write_manifest(config)
     blob = write_blob(config, DIGEST_A)
@@ -47,7 +50,7 @@ def test_partial_cli_copy_is_removed_and_retry_works(make_config, monkeypatch, f
         shutil.copyfile(source, target)
         return subprocess.CompletedProcess(command, 0, stdout="copied", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    use_lms_cli(monkeypatch, config, run)
     if failure == "interrupt":
         with pytest.raises(KeyboardInterrupt):
             service.sync(sync_all=True, link_mode=LinkMode.COPY)
@@ -60,11 +63,6 @@ def test_partial_cli_copy_is_removed_and_retry_works(make_config, monkeypatch, f
 
 
 def test_killed_process_leaves_recoverable_temporary_import(tmp_path):
-    import os
-    import sys
-
-    from studiolink.transactions import recover_imports
-
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     code = """
@@ -86,8 +84,6 @@ with import_transaction(Path(sys.argv[1]), 'weights.gguf') as target:
 
 
 def test_recovery_preserves_active_transaction(tmp_path):
-    from studiolink.transactions import import_transaction, recover_imports
-
     with import_transaction(tmp_path, "weights.gguf") as target:
         target.write_bytes(b"GGUFpartial")
         recover_imports(tmp_path)
@@ -95,9 +91,15 @@ def test_recovery_preserves_active_transaction(tmp_path):
     assert not target.exists()
 
 
-def test_publication_never_overwrites_existing_destination(tmp_path):
-    from studiolink.transactions import publish_import
+@pytest.mark.parametrize("hardlinks", [True, False])
+def test_publication_never_overwrites_existing_destination(
+    tmp_path, monkeypatch, hardlinks
+):
+    def unsupported(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "hardlinks unsupported")
 
+    if not hardlinks:
+        monkeypatch.setattr("os.link", unsupported)
     staged = tmp_path / "staged"
     staged.write_bytes(b"GGUFnew")
     target = tmp_path / "existing"
@@ -109,10 +111,6 @@ def test_publication_never_overwrites_existing_destination(tmp_path):
 
 
 def test_copy_publication_works_without_filesystem_hardlinks(tmp_path, monkeypatch):
-    import os
-
-    from studiolink.transactions import publish_import
-
     staged = tmp_path / "staged"
     staged.write_bytes(b"GGUFnew")
     target = tmp_path / "model"
@@ -127,10 +125,6 @@ def test_copy_publication_works_without_filesystem_hardlinks(tmp_path, monkeypat
 
 
 def test_prune_reports_and_removes_abandoned_partial_import(library):
-    import json
-
-    from studiolink.transactions import TRANSACTIONS
-
     config, service, _, _, _ = library
     work = config.lmstudio_models_dir / TRANSACTIONS / "import-interrupted"
     work.mkdir(parents=True)

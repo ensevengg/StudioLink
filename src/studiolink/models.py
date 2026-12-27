@@ -13,15 +13,11 @@ class LinkMode(StrEnum):
 
     @property
     def lms_flag(self) -> str:
-        return {
-            LinkMode.HARD_LINK: "--hard-link",
-            LinkMode.COPY: "--copy",
-            LinkMode.SYMBOLIC_LINK: "--symbolic-link",
-        }[self]
+        return f"--{self.value}"
 
 
 class ImportMode(StrEnum):
-    ALIAS = "alias"  # Stage a .gguf hard link, then import that - default
+    ALIAS = "alias"  # Stage a readable .gguf link, then import that (default)
     DIRECT = "direct"  # Import the Ollama blob file directly (no staging alias)
 
 
@@ -42,10 +38,7 @@ class OllamaArtifact:
     media_type: str
     digest: str | None
     blob_path: Path | None
-    declared_size: int | None
-    blob_size: int | None
     gguf_valid: bool
-    manifest_index: int
     issues: tuple[str, ...] = ()
 
     @property
@@ -68,8 +61,6 @@ class OllamaModel:
     manifest_path: Path
     model_digest: str | None
     blob_path: Path | None
-    declared_size: int | None
-    blob_size: int | None
     gguf_valid: bool
     issues: tuple[str, ...] = ()
     artifacts: tuple[OllamaArtifact, ...] = ()
@@ -80,27 +71,18 @@ class OllamaModel:
             return ModelReadiness.READY
         if any("not supported" in issue for issue in self.issues):
             return ModelReadiness.INVALID
-        if self.artifacts:
-            if any(
-                artifact.readiness is ModelReadiness.INVALID
-                for artifact in self.artifacts
-            ):
-                return ModelReadiness.INVALID
-            if any(
-                artifact.readiness is ModelReadiness.STALE
-                for artifact in self.artifacts
-            ):
-                return ModelReadiness.STALE
+        if any(
+            artifact.readiness is ModelReadiness.INVALID for artifact in self.artifacts
+        ):
+            return ModelReadiness.INVALID
+        # Artifact issues are copied into the model's, so this covers a
+        # projector or model blob that has gone missing too.
         if any(
             "blob is missing from the Ollama blob store" in issue
             for issue in self.issues
         ):
             return ModelReadiness.STALE
         return ModelReadiness.INVALID
-
-    @property
-    def blob_present(self) -> bool:
-        return self.blob_path is not None and self.blob_path.exists()
 
     @property
     def short_name(self) -> str:
@@ -118,10 +100,12 @@ class OllamaModel:
         return f"ollama/{'-'.join(repo_parts)}"
 
     @property
+    def has_projector(self) -> bool:
+        return any(a.role is ArtifactRole.PROJECTOR for a in self.artifacts)
+
+    @property
     def import_user_repo(self) -> str:
-        if not any(
-            artifact.role is ArtifactRole.PROJECTOR for artifact in self.artifacts
-        ):
+        if not self.has_projector:
             return self.user_repo
         identity = "-".join(
             (artifact.digest or "unknown").split(":")[-1][:12]
@@ -235,27 +219,6 @@ class SyncRecord:
             f"sync record for {self.canonical_name!r} has no model artifact"
         )
 
-    # Compatibility properties for callers and schema-v1 JSON consumers.
-    @property
-    def digest(self) -> str:
-        return self.primary_artifact.digest
-
-    @property
-    def blob_path(self) -> Path:
-        return self.primary_artifact.blob_path
-
-    @property
-    def import_alias_path(self) -> Path:
-        return self.primary_artifact.import_alias_path
-
-    @property
-    def imported_model_path(self) -> Path | None:
-        return self.primary_artifact.imported_model_path
-
-    @property
-    def import_command(self) -> tuple[str, ...]:
-        return self.primary_artifact.import_command
-
     def to_json(self) -> dict[str, object]:
         primary = self.primary_artifact
         return {
@@ -281,35 +244,18 @@ class SyncRecord:
     @classmethod
     def from_json(cls, payload: dict[str, object]) -> "SyncRecord":
         artifacts_payload = payload.get("artifacts")
-        if artifacts_payload is not None:
-            if not isinstance(artifacts_payload, list):
-                raise TypeError("artifacts must be a list")
-            artifacts = tuple(
-                SyncedArtifact.from_json(item)
-                for item in artifacts_payload
-                if isinstance(item, dict)
-            )
-            if len(artifacts) != len(artifacts_payload) or not artifacts:
-                raise TypeError("artifacts must contain artifact objects")
-        else:
-            import_command = payload.get("import_command", [])
-            if not isinstance(import_command, list):
-                raise TypeError("import_command must be a list")
-            artifacts = (
-                SyncedArtifact(
-                    role=ArtifactRole.MODEL,
-                    digest=str(payload["digest"]),
-                    blob_path=Path(str(payload["blob_path"])),
-                    import_alias_path=Path(str(payload["import_alias_path"])),
-                    imported_model_path=(
-                        Path(str(payload["imported_model_path"]))
-                        if payload.get("imported_model_path")
-                        else None
-                    ),
-                    import_command=tuple(str(item) for item in import_command),
-                    imported_identity=_parse_identity(payload.get("imported_identity")),
-                ),
-            )
+        if artifacts_payload is None:
+            # v0.2.0 kept its single model artifact's fields on the record.
+            artifacts_payload = [{**payload, "role": ArtifactRole.MODEL.value}]
+        if not isinstance(artifacts_payload, list):
+            raise TypeError("artifacts must be a list")
+        artifacts = tuple(
+            SyncedArtifact.from_json(item)
+            for item in artifacts_payload
+            if isinstance(item, dict)
+        )
+        if len(artifacts) != len(artifacts_payload) or not artifacts:
+            raise TypeError("artifacts must contain artifact objects")
         if sum(artifact.role is ArtifactRole.MODEL for artifact in artifacts) != 1:
             raise ValueError("sync record must contain exactly one model artifact")
         if sum(artifact.role is ArtifactRole.PROJECTOR for artifact in artifacts) > 1:
@@ -320,89 +266,22 @@ class SyncRecord:
             link_mode=LinkMode(str(payload["link_mode"])),
             imported_at=datetime.fromisoformat(str(payload["imported_at"])),
             artifacts=artifacts,
-            vision_confirmed=(
-                payload.get("vision_confirmed") is True
-                if any(
-                    artifact.role is ArtifactRole.PROJECTOR for artifact in artifacts
-                )
-                else True
-            ),
+            # One model plus at most one projector: two artifacts mean a bundle.
+            vision_confirmed=len(artifacts) == 1
+            or payload.get("vision_confirmed") is True,
         )
-
-
-def model_artifacts(model: OllamaModel) -> tuple[OllamaArtifact, ...]:
-    """Artifacts to import; models built without a manifest scan have one."""
-    if model.artifacts:
-        return model.artifacts
-    if model.model_digest is None or model.blob_path is None:
-        return ()
-    return (
-        OllamaArtifact(
-            role=ArtifactRole.MODEL,
-            media_type="application/vnd.ollama.image.model",
-            digest=model.model_digest,
-            blob_path=model.blob_path,
-            declared_size=model.declared_size,
-            blob_size=model.blob_size,
-            gguf_valid=model.gguf_valid,
-            manifest_index=0,
-            issues=model.issues,
-        ),
-    )
-
-
-def is_synced(
-    model: OllamaModel, record: SyncRecord | None, models_dir: Path | None = None
-) -> bool:
-    """A saved digest is insufficient: every imported file must still work.
-
-    An import whose Ollama blob has since gone missing still counts while the
-    file is verifiably the one StudioLink created; it needs nothing from Ollama.
-    """
-    from studiolink.files import artifact_destination, intact_destination
-
-    if record is None or model.readiness is ModelReadiness.INVALID:
-        return False
-    sources = model_artifacts(model)
-    expected = tuple((artifact.role, artifact.digest) for artifact in sources)
-    actual = tuple((artifact.role, artifact.digest) for artifact in record.artifacts)
-    if not sources or actual != expected:
-        return False
-    if len(sources) > 1 and not record.vision_confirmed:
-        return False
-    try:
-        for source, artifact in zip(sources, record.artifacts):
-            target = (
-                artifact_destination(record, artifact, models_dir)
-                if models_dir
-                else artifact.imported_model_path
-            )
-            # LM Studio does not list files without this extension; ``--direct``
-            # imports made by 0.3.0 and earlier lack it and are made again.
-            if target is None or target.suffix != ".gguf":
-                return False
-            if not intact_destination(target, source, record.link_mode, artifact):
-                return False
-    except (OSError, ValueError):
-        return False
-    return True
 
 
 @dataclass(slots=True, frozen=True)
 class LMStudioModel:
-    model_key: str
     path: str
     vision: bool
-    model_type: str
 
 
 @dataclass(slots=True, frozen=True)
 class ImportResult:
     command: tuple[str, ...]
     stdout: str
-    stderr: str
-    return_code: int
-    dry_run: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -422,11 +301,11 @@ class DoctorCheck:
 
 @dataclass(slots=True, frozen=True)
 class PruneResult:
-    """A staging alias eligible for removal (or reported in a dry run)."""
+    """A file prune removed, tried to remove, or would remove in a dry run."""
 
     path: Path
     size: int
-    would_free: bool  # alias is the last link, so deleting it frees disk space
+    would_free: bool  # last link, so deleting it frees disk space
     reason: str
     removed: bool
 
@@ -446,7 +325,8 @@ class PruneReport:
     aliases: tuple[PruneResult, ...] = ()
     records_removed: tuple[str, ...] = ()
     imports: tuple[PruneResult, ...] = ()
-    # Missing from the scanned store, but their blobs still exist elsewhere.
+    # Missing from the scanned store, but their own store still has the blobs
+    # or can't be read.
     records_kept: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, object]:

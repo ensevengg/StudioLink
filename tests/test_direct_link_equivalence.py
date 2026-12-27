@@ -8,17 +8,21 @@ import os
 import random
 import re
 import subprocess
-from pathlib import Path, PurePath, PureWindowsPath
+from pathlib import Path, PurePath
 
 import pytest
-from conftest import write_blob, write_manifest
-from test_direct_link_imports import LINK_MODES, fake_lms
+from conftest import (
+    LINK_MODES,
+    FakeLmsCli,
+    config_at,
+    use_lms_cli,
+    write_blob,
+    write_manifest,
+)
 
-import studiolink.lmstudio_adapter as adapter_module
 from studiolink.config import StudioLinkConfig
 from studiolink.files import destination_path, link_target
 from studiolink.lmstudio_adapter import LMStudioAdapter
-from studiolink.models import model_artifacts
 from studiolink.service import StudioLinkService
 from studiolink.transactions import TRANSACTIONS
 
@@ -74,7 +78,7 @@ def place_foreign_files(config, service, indexes: set[int]) -> None:
     """User files already at the paths StudioLink is about to import to."""
     for model in service.scan():
         if int(model.repository[3:-1]) in indexes:
-            name = model.artifact_import_filename(model_artifacts(model)[0])
+            name = model.artifact_import_filename(model.artifacts[0])
             foreign = destination_path(
                 config.lmstudio_models_dir, model.import_user_repo, name
             )
@@ -93,40 +97,21 @@ def neutral(message: str, root: PurePath) -> str:
 def run_plan(
     root: Path, scenario: dict, monkeypatch, *, direct: bool
 ) -> tuple[dict, int]:
-    root.mkdir()
-    state = root / "studiolink"
-    models_dir = root / "ollama"
-    config = StudioLinkConfig(
-        ollama_exe=root / "ollama.exe",
-        lms_exe=root / "lms.exe",
-        ollama_models_dir=models_dir,
-        ollama_manifests_dir=models_dir / "manifests",
-        ollama_blobs_dir=models_dir / "blobs",
-        lmstudio_models_dir=root / "lmstudio",
-        state_dir=state,
-        state_file=state / "state.json",
-        import_staging_dir=state / "imports",
-    )
-    monkeypatch.setattr(
-        adapter_module,
-        "lmstudio_models_directory",
-        lambda home: config.lmstudio_models_dir,
-    )
+    config = config_at(root)
+    fake = FakeLmsCli(config.lmstudio_models_dir)
     adapter = LMStudioAdapter(config)
     if not direct:
         monkeypatch.setattr(adapter, "_link_directly", lambda *args: False)
     service = StudioLinkService(config=config, lmstudio=adapter)
     link_fails: set[str] = set()
-    launches: list[list[str]] = []
-    lms = fake_lms(config.lmstudio_models_dir, launches)
 
     def run(command, **kwargs):
         try:
-            return lms(command, **kwargs)
+            return fake(command, **kwargs)
         except OSError as exc:  # lms reports a failed link and exits 1.
             raise subprocess.CalledProcessError(1, command, stderr=str(exc)) from exc
 
-    monkeypatch.setattr(subprocess, "run", run)
+    use_lms_cli(monkeypatch, config, run)
 
     def refused(target) -> bool:
         # The filesystem refuses these links, whoever makes them.
@@ -209,23 +194,11 @@ def run_plan(
         json.dumps(records).replace(json.dumps(str(root))[1:-1], "<root>")
     )
     outcome["transactions"] = sorted(p.name for p in transactions.glob("*/*"))
-    return outcome, len(launches)
-
-
-def test_neutral_messages_hide_windows_paths():
-    root = PureWindowsPath(r"C:\Temp\lms")
-    error = OSError(errno.EPERM, "refused", str(root / "import-ab1" / "x.gguf"))
-    assert neutral(f"{root} {error}", root) == (
-        "<root> [Errno 1] refused: '<root>\\\\import-*\\\\x.gguf'"
-    )
+    return outcome, len(fake.imports)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_direct_links_match_always_running_lms(tmp_path, monkeypatch, seed):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
+def test_direct_links_match_always_running_lms(tmp_path, monkeypatch, home, seed):
     scenario = plan(seed)
     reference, lms_launches = run_plan(
         tmp_path / "lms", scenario, monkeypatch, direct=False
@@ -235,6 +208,3 @@ def test_direct_links_match_always_running_lms(tmp_path, monkeypatch, seed):
     )
     assert direct == reference, f"seed={seed} scenario={scenario}"
     assert direct_launches <= lms_launches, f"seed={seed}"
-    print(
-        f"seed={seed} lms launches: always-lms {lms_launches}, direct {direct_launches}"
-    )

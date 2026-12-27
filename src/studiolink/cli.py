@@ -6,12 +6,11 @@ import logging
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+from dataclasses import asdict
 from datetime import timezone
 
 from studiolink import __version__
-from studiolink.lmstudio_adapter import LMStudioError
-from studiolink.models import DoctorCheck, ImportMode, LinkMode, SyncResult
+from studiolink.models import ImportMode, LinkMode, OllamaModel, SyncResult
 from studiolink.service import StatusEntry, StudioLinkService
 
 logger = logging.getLogger("studiolink")
@@ -42,7 +41,14 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sdl",
         parents=[common],
         description="Sync Ollama-downloaded GGUF models into LM Studio.",
-        epilog="Run 'sdl <command> --help' for command-specific options.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  sdl sync <modelname>           # Import a specific model
+  sdl sync --all                 # Import all discovered models
+  sdl -v scan                    # Scan with debug output
+  sdl prune --dry-run            # Preview cleanup
+
+Run 'sdl <command> --help' for command-specific options.""",
     )
     parser.add_argument(
         "--version",
@@ -50,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"StudioLink {__version__}",
     )
     subparsers = parser.add_subparsers(
-        dest="command", required=True, metavar="<command>"
+        title="Available Commands", dest="command", required=True, metavar="<command>"
     )
 
     scan_parser = subparsers.add_parser(
@@ -73,17 +79,17 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview the import command without changing state.",
+        help="Show what would be imported without changing anything.",
     )
-    sync_parser.add_argument(
-        "--copy", action="store_true", help="Use LM Studio copy mode."
-    )
-    sync_parser.add_argument(
-        "--hard-link", action="store_true", help="Use LM Studio hard-link mode."
-    )
-    sync_parser.add_argument(
-        "--symbolic-link", action="store_true", help="Use LM Studio symbolic-link mode."
-    )
+    link_modes = sync_parser.add_mutually_exclusive_group()
+    for mode in (LinkMode.COPY, LinkMode.HARD_LINK, LinkMode.SYMBOLIC_LINK):
+        link_modes.add_argument(
+            mode.lms_flag,
+            dest="link_mode",
+            action="store_const",
+            const=mode,
+            help=f"Use LM Studio {mode} mode.",
+        )
     sync_parser.add_argument(
         "--direct",
         action="store_true",
@@ -131,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     help_parser = subparsers.add_parser(
         "help",
         parents=[common],
-        help="Show the full command reference.",
+        help="Show this command overview.",
     )
     help_parser.set_defaults(func=run_help, needs_service=False)
     return parser
@@ -152,36 +158,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(args_list)
     _configure_logging(getattr(args, "verbose", False))
 
-    # help and upgrade never touch the libraries, so they skip building the
-    # service (and its configuration probes, such as `systemctl show`).
-    if not getattr(args, "needs_service", True):
-        return _run_command(args, lambda: args.func(args))
-
-    service = StudioLinkService()
-    logger.debug("Configuration loaded:")
-    logger.debug(
-        "  Ollama manifests: %s (v2), %s (legacy)",
-        service.config.ollama_manifests_v2_path,
-        service.config.ollama_manifests_dir,
-    )
-    logger.debug("  Ollama blobs: %s", service.config.ollama_blobs_dir)
-    logger.debug("  LM Studio models: %s", service.config.lmstudio_models_dir)
-    logger.debug("  State file: %s", service.config.state_file)
-    return _run_command(args, lambda: args.func(args, service))
-
-
-def _run_command(args: argparse.Namespace, command: Callable[[], int]) -> int:
     try:
-        return int(command())
+        if not getattr(args, "needs_service", True):
+            # help and upgrade never touch the libraries, so they skip building
+            # the service (and its configuration probes, such as `systemctl show`).
+            return args.func(args)
+        service = StudioLinkService()
+        logger.debug("Configuration loaded:")
+        logger.debug(
+            "  Ollama manifests: %s (v2), %s (legacy)",
+            service.config.ollama_manifests_v2_path,
+            service.config.ollama_manifests_dir,
+        )
+        logger.debug("  Ollama blobs: %s", service.config.ollama_blobs_dir)
+        logger.debug("  LM Studio models: %s", service.config.lmstudio_models_dir)
+        logger.debug("  State file: %s", service.config.state_file)
+        return args.func(args, service)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except LMStudioError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
     except Exception as exc:
-        if getattr(args, "verbose", False):
-            logger.debug("Unhandled error:", exc_info=True)
+        logger.debug("Unhandled error:", exc_info=True)
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -213,7 +210,7 @@ def run_scan(args: argparse.Namespace, service: StudioLinkService) -> int:
 
 
 def run_sync(args: argparse.Namespace, service: StudioLinkService) -> int:
-    mode = _resolve_link_mode(args)
+    mode = args.link_mode
     import_mode = ImportMode.DIRECT if args.direct else ImportMode.ALIAS
     if mode is None and not args.json:
         automatic, reason = service.default_link_mode()
@@ -225,18 +222,17 @@ def run_sync(args: argparse.Namespace, service: StudioLinkService) -> int:
             )
     results = service.sync(
         model_names=args.models,
-        sync_all=bool(args.all),
+        sync_all=args.all,
         link_mode=mode,
         import_mode=import_mode,
-        dry_run=bool(args.dry_run),
+        dry_run=args.dry_run,
     )
     if args.json:
         print(json.dumps([_sync_result_to_json(item) for item in results], indent=2))
-        return 0 if all(item.status != "error" for item in results) else 1
-
-    for item in results:
-        print(f"- {item.model.canonical_name}: {item.status}")
-        print(f"  {item.message}")
+    else:
+        for item in results:
+            print(f"- {item.model.canonical_name}: {item.status}")
+            print(f"  {item.message}")
     return 0 if all(item.status != "error" for item in results) else 1
 
 
@@ -267,17 +263,16 @@ def run_status(args: argparse.Namespace, service: StudioLinkService) -> int:
 def run_doctor(args: argparse.Namespace, service: StudioLinkService) -> int:
     checks = service.doctor()
     if args.json:
-        print(json.dumps([_doctor_check_to_json(check) for check in checks], indent=2))
-        return 0 if all(check.ok for check in checks) else 1
-
-    for check in checks:
-        prefix = "OK" if check.ok else "FAIL"
-        print(f"- {prefix}: {check.name} -> {check.details}")
+        print(json.dumps([asdict(check) for check in checks], indent=2))
+    else:
+        for check in checks:
+            prefix = "OK" if check.ok else "FAIL"
+            print(f"- {prefix}: {check.name} -> {check.details}")
     return 0 if all(check.ok for check in checks) else 1
 
 
 def run_prune(args: argparse.Namespace, service: StudioLinkService) -> int:
-    report = service.prune(dry_run=bool(args.dry_run))
+    report = service.prune(dry_run=args.dry_run)
     files = (*report.imports, *report.aliases)
     failed = not report.dry_run and any(not item.removed for item in files)
     if args.json:
@@ -378,81 +373,19 @@ def _version_tuple(version: str) -> tuple[int, ...]:
 
 
 def run_help(args: argparse.Namespace) -> int:
-    help_text = """StudioLink - Sync Ollama-downloaded GGUF models into LM Studio.
-
-Available Commands:
-
-  scan              Discover GGUF-backed Ollama models.
-                    Usage: sdl scan [--json] [-v]
-
-  sync              Import one or more models into LM Studio.
-                    Usage: sdl sync <model> [<model>...] [--copy|--hard-link|--symbolic-link] [--direct] [--dry-run] [--json] [-v]
-                           sdl sync --all [--copy|--hard-link|--symbolic-link] [--direct] [--dry-run] [--json] [-v]
-
-  status            Show discovered models and sync state.
-                    Usage: sdl status [--json] [-v]
-
-  doctor            Check local StudioLink prerequisites.
-                    Usage: sdl doctor [--json] [-v]
-
-  prune             Safely remove unneeded staging aliases and stale state
-                    after a complete Ollama library scan.
-                    Usage: sdl prune [--dry-run] [--json] [-v]
-
-  upgrade           Check for and install a newer StudioLink version.
-                    Usage: sdl upgrade [-v]
-
-  help              Show this help message.
-
-Global Options:
-
-  -v, --verbose     Enable verbose output (debug logging).
-  --version         Show version information.
-  --help            Show help for a specific command.
-
-Examples:
-
-  sdl scan                       # List all available models
-  sdl -v scan                    # Scan with debug output
-  sdl sync <modelname>           # Import a specific model
-  sdl sync --all                 # Import all discovered models
-  sdl status                     # Check sync status
-  sdl doctor                     # Verify prerequisites
-  sdl prune                      # Clean up orphaned import aliases
-
-For more help on a specific command:
-  sdl <command> --help
-"""
-    print(help_text)
+    build_parser().print_help()
     return 0
 
 
-def _resolve_link_mode(args: argparse.Namespace) -> LinkMode | None:
-    selected = [
-        mode
-        for flag, mode in (
-            (args.copy, LinkMode.COPY),
-            (args.hard_link, LinkMode.HARD_LINK),
-            (args.symbolic_link, LinkMode.SYMBOLIC_LINK),
-        )
-        if flag
-    ]
-    if len(selected) > 1:
-        raise ValueError("choose only one of --copy, --hard-link, or --symbolic-link")
-    return selected[0] if selected else None
-
-
-def _model_to_json(model: object) -> dict[str, object]:
+def _model_to_json(model: OllamaModel) -> dict[str, object]:
     return {
-        "canonical_name": getattr(model, "canonical_name"),
-        "fully_qualified_name": getattr(model, "fully_qualified_name"),
-        "blob_path": str(getattr(model, "blob_path"))
-        if getattr(model, "blob_path")
-        else None,
-        "readiness": getattr(model, "readiness").value,
-        "gguf_valid": getattr(model, "gguf_valid"),
-        "issues": list(getattr(model, "issues")),
-        "user_repo": getattr(model, "user_repo"),
+        "canonical_name": model.canonical_name,
+        "fully_qualified_name": model.fully_qualified_name,
+        "blob_path": str(model.blob_path) if model.blob_path else None,
+        "readiness": model.readiness.value,
+        "gguf_valid": model.gguf_valid,
+        "issues": list(model.issues),
+        "user_repo": model.user_repo,
         "artifacts": [
             {
                 "role": artifact.role.value,
@@ -463,7 +396,7 @@ def _model_to_json(model: object) -> dict[str, object]:
                 "gguf_valid": artifact.gguf_valid,
                 "issues": list(artifact.issues),
             }
-            for artifact in getattr(model, "artifacts", ())
+            for artifact in model.artifacts
         ],
     }
 
@@ -485,12 +418,4 @@ def _status_entry_to_json(entry: StatusEntry) -> dict[str, object]:
         "sync_record": None
         if entry.sync_record is None
         else entry.sync_record.to_json(),
-    }
-
-
-def _doctor_check_to_json(check: DoctorCheck) -> dict[str, object]:
-    return {
-        "name": check.name,
-        "ok": check.ok,
-        "details": check.details,
     }

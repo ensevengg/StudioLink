@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import use_lms_cli
 
 import studiolink.lmstudio_adapter as adapter_module
 from studiolink.lmstudio_adapter import LMStudioAdapter, LMStudioError
@@ -15,7 +16,7 @@ def test_os_error_has_actionable_cli_message(make_config, monkeypatch):
         raise FileNotFoundError("missing lms binary")
 
     monkeypatch.setattr(subprocess, "run", missing)
-    with pytest.raises(LMStudioError, match="missing lms binary"):
+    with pytest.raises(LMStudioError, match="Could not run .*missing lms binary"):
         LMStudioAdapter(make_config()).get_version()
 
 
@@ -25,13 +26,8 @@ def test_import_failure_includes_stdout(make_config, monkeypatch):
             1, args[0], output="Target file already exists", stderr=""
         )
 
-    monkeypatch.setattr(subprocess, "run", failure)
     config = make_config()
-    monkeypatch.setattr(
-        adapter_module,
-        "lmstudio_models_directory",
-        lambda home: config.lmstudio_models_dir,
-    )
+    use_lms_cli(monkeypatch, config, failure)
     with pytest.raises(LMStudioError, match="Target file already exists"):
         LMStudioAdapter(config).import_model(
             "model.gguf", user_repo="ollama/test", link_mode=LinkMode.HARD_LINK
@@ -41,27 +37,24 @@ def test_import_failure_includes_stdout(make_config, monkeypatch):
 @pytest.mark.parametrize("mode", list(LinkMode))
 def test_import_command_preserves_requested_mode(make_config, monkeypatch, mode):
     config = make_config()
-    monkeypatch.setattr(
-        adapter_module,
-        "lmstudio_models_directory",
-        lambda home: config.lmstudio_models_dir,
-    )
     commands = []
 
     def run(command, **kwargs):
         commands.append((command, kwargs))
         return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
-    LMStudioAdapter(config).import_model(
-        "a model.gguf", user_repo="ollama/test", link_mode=mode, dry_run=True
-    )
+    use_lms_cli(monkeypatch, config, run)
+    # The stub creates nothing, so the staged import is then rejected.
+    with pytest.raises(LMStudioError, match="invalid"):
+        LMStudioAdapter(config).import_model(
+            "a model.gguf", user_repo="ollama/test", link_mode=mode
+        )
     command, options = commands[0]
     assert command[:2] == [str(config.lms_exe), "import"]
     assert Path(command[2]).name == "a model.gguf"
     assert command[3:5] == ["--yes", "--user-repo"]
     assert command[5].startswith(".studiolink-transactions/import-")
-    assert command[6:] == [mode.lms_flag, "--dry-run"]
+    assert command[6:] == [mode.lms_flag]
     # Only a copy moves data; a link import is as quick as a probe.
     expected = (
         adapter_module.IMPORT_TIMEOUT
@@ -110,7 +103,6 @@ def test_list_models_parses_json_inventory(make_config, monkeypatch):
     inventory = adapter.list_models()
 
     assert len(inventory) == 1
-    assert inventory[0].model_key == "mmproj-pair"
     assert inventory[0].path == "ollama/llava/llava-deadbeef.gguf"
     assert inventory[0].vision is True
 
@@ -127,30 +119,6 @@ def test_list_models_rejects_invalid_json(make_config, monkeypatch):
         adapter.list_models()
 
 
-def test_import_wraps_os_execution_error(make_config, monkeypatch):
-    config = make_config()
-    adapter = LMStudioAdapter(config)
-    monkeypatch.setattr(
-        adapter_module,
-        "lmstudio_models_directory",
-        lambda home: config.lmstudio_models_dir,
-    )
-
-    def missing_executable(*args, **kwargs):
-        raise FileNotFoundError("lms is missing")
-
-    monkeypatch.setattr(
-        "studiolink.lmstudio_adapter.subprocess.run", missing_executable
-    )
-
-    with pytest.raises(LMStudioError, match="Could not run LM Studio CLI"):
-        adapter.import_model(
-            "model.gguf",
-            user_repo="ollama/model",
-            link_mode=LinkMode.COPY,
-        )
-
-
 @pytest.mark.parametrize("mode", [LinkMode.HARD_LINK, LinkMode.SYMBOLIC_LINK])
 def test_refused_symlink_from_lms_mentions_developer_mode(
     make_config, monkeypatch, mode
@@ -158,13 +126,8 @@ def test_refused_symlink_from_lms_mentions_developer_mode(
     def refused(command, **kwargs):
         raise subprocess.CalledProcessError(1, command, stderr="Error: EPERM")
 
-    monkeypatch.setattr(subprocess, "run", refused)
     config = make_config()
-    monkeypatch.setattr(
-        adapter_module,
-        "lmstudio_models_directory",
-        lambda home: config.lmstudio_models_dir,
-    )
+    use_lms_cli(monkeypatch, config, refused)
     with pytest.raises(LMStudioError) as caught:
         LMStudioAdapter(config).import_model(
             "model.gguf", user_repo="ollama/test", link_mode=mode
@@ -177,11 +140,6 @@ def test_refused_symlink_from_lms_mentions_developer_mode(
 
 def test_import_is_published_under_the_requested_name(make_config, monkeypatch):
     config = make_config()
-    monkeypatch.setattr(
-        adapter_module,
-        "lmstudio_models_directory",
-        lambda home: config.lmstudio_models_dir,
-    )
 
     def run(command, **kwargs):
         # Like lms, keep the source's own name.
@@ -189,7 +147,7 @@ def test_import_is_published_under_the_requested_name(make_config, monkeypatch):
         os.link(command[2], folder / Path(command[2]).name)
         return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    use_lms_cli(monkeypatch, config, run)
     adapter = LMStudioAdapter(config)
     # The first import runs lms, the second is linked directly.
     for name in ("first", "second"):

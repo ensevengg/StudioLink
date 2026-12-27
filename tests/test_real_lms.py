@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -132,7 +133,7 @@ def real_cli(tmp_path):
             return paths[0]
 
     cli = CLI()
-    cli.root, cli.models, cli.source, cli.state = root, models, source, state
+    cli.models, cli.state = models, state
     return cli
 
 
@@ -170,8 +171,7 @@ def test_real_lms_full_lifecycle(real_cli, mode):
     assert json.loads((real_cli.state / "state.json").read_text())["sync_records"] == {}
 
 
-@pytest.mark.parametrize("first", list(LinkMode))
-@pytest.mark.parametrize("second", list(LinkMode))
+@pytest.mark.parametrize(("first", "second"), list(permutations(LinkMode, 2)))
 @pytest.mark.parametrize("lose_state", [False, True])
 def test_real_lms_mode_conversion(real_cli, first, second, lose_state):
     blob, _ = real_cli.model()

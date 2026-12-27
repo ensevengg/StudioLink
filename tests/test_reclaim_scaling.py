@@ -1,16 +1,14 @@
-"""Re-pull reclaim: the faster link walk protects exactly as before."""
+"""The walk for users' links, and what re-pull reclaim spares because of it."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import pathlib
-import random
-import shutil
 import stat
 import sys
-from collections import Counter
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -19,7 +17,7 @@ from conftest import FakeLMStudio, write_blob, write_manifest
 import studiolink.files as files_module
 import studiolink.syncer as syncer_module
 from studiolink.files import SymlinkReferences, _is_link, link_target
-from studiolink.models import ArtifactRole, LinkMode
+from studiolink.models import ArtifactRole, LinkMode, SyncedArtifact, SyncRecord
 from studiolink.service import StudioLinkService
 from studiolink.state import StateStore
 from studiolink.syncer import Syncer
@@ -367,13 +365,9 @@ def test_folder_that_can_be_listed_but_not_entered(tmp_path):
     shut.chmod(0o444)
     try:
         walked = SymlinkReferences(root)
-        _, expected = reference_walk(root)
     finally:
         shut.chmod(0o755)
     assert len(walked.errors) == 1 and "Permission denied" in walked.errors[0]
-    # The per-path walk noticed this only before Python 3.14, where
-    # is_symlink() raises when lstat fails.
-    assert bool(expected) is (sys.version_info < (3, 14))
 
 
 def test_protects_ignores_removed_links_and_skips_unrelated_paths(tmp_path):
@@ -399,15 +393,14 @@ def digest(index: int, generation: int) -> str:
 
 
 class Library:
-    def __init__(self, make_config, count: int, mode: LinkMode = LinkMode.COPY):
-        self.config = make_config() if callable(make_config) else make_config
-        self.adapter = FakeLMStudio()
-        self.adapter.config = self.config
-        self.service = StudioLinkService(config=self.config, lmstudio=self.adapter)
+    def __init__(self, make_config, count: int):
+        self.config = make_config()
+        self.service = StudioLinkService(
+            config=self.config, lmstudio=FakeLMStudio(self.config)
+        )
         self.count = count
-        self.mode = mode
         self.pull(0)
-        results = self.service.sync(sync_all=True, link_mode=mode)
+        results = self.service.sync(sync_all=True, link_mode=LinkMode.COPY)
         assert all(result.status == "synced" for result in results), results
 
     def pull(self, generation: int, indexes=None) -> None:
@@ -448,286 +441,57 @@ def test_link_made_between_two_reclaims_is_honoured(make_config, monkeypatch):
     assert second.exists() and mine.resolve() == second.resolve()
 
 
-class MainReferences:
-    """SymlinkReferences as on main: os.walk and an lstat per entry."""
-
-    _key = SymlinkReferences._key
-
-    def __init__(self, root: Path) -> None:
-        self._keys: dict[Path, Path] = {}
-        self.root = Path(os.path.normcase(os.path.realpath(root)))
-        self._targets, self.errors = reference_walk(root)
-
-    def protects(self, path: Path, *, removed=()) -> bool:
-        gone = {self._key(p) for p in removed}
-        key = self._key(path)
-        candidates = [key]
-        candidates.extend(
-            parent
-            for parent in key.parents
-            if parent != self.root and parent.is_relative_to(self.root)
-        )
-        return any(
-            self._key(link) not in gone and _is_link(link)
-            for candidate in candidates
-            for link in self._targets.get(candidate, ())
-        )
-
-
-def main_reclaim(syncer: Syncer, existing, record, records) -> None:
-    """Syncer._reclaim and files.remove_import as on main."""
-    root = syncer.config.lmstudio_models_dir
-    staging = syncer.config.import_staging_dir
-    keep = syncer._targets(record)
-    keep.update(artifact.import_alias_path for artifact in record.artifacts)
-    for name, other in records.items():
-        if name != record.canonical_name:
-            keep.update(syncer._targets(other))
-            keep.update(artifact.import_alias_path for artifact in other.artifacts)
-    references = MainReferences(root)
-    if references.errors:
-        return
-    removed: set[Path] = set()
-    for artifact in existing.artifacts:
-        path = files_module.artifact_destination(existing, artifact, root)
-        if path not in keep and (path.exists() or path.is_symlink()):
-            if not files_module.owns_destination(existing, artifact, path):
-                raise RuntimeError(f"Refusing to remove {path}")
-            if references.protects(path, removed=removed):
-                continue
-            path.unlink()
-            removed.add(path)
-            files_module.remove_empty_parents(path, root)
-    for artifact in existing.artifacts:
-        alias = artifact.import_alias_path
-        if alias.parent.resolve() == staging.resolve() and alias not in keep:
-            if not references.protects(alias, removed=removed):
-                alias.unlink(missing_ok=True)
-
-
-def make_link(link: Path, target: Path, *, folder: bool = False) -> None:
-    if folder and sys.platform == "win32" and len(link.name) % 2:
-        import _winapi  # type: ignore[import-not-found]
-
-        # Junctions need no privilege on Windows and are links here too.
-        _winapi.CreateJunction(str(target), str(link))  # type: ignore[attr-defined]
-        return
-    try:
-        link.symlink_to(target, target_is_directory=folder)
-    except FileExistsError:
-        raise
-    except OSError as exc:  # pragma: no cover - Windows without Developer Mode
-        pytest.skip(f"symlinks unavailable: {exc}")
-
-
-def scenario(base: Path, template, seed: int):
-    """A random library, re-pull plan and mid-sync changes, built under ``base``.
-
-    Built twice from one seed, so main's logic and the new one each get an
-    identical copy.
-    """
-    from datetime import datetime, timezone
-
-    from studiolink.models import SyncedArtifact, SyncRecord
-
-    rng = random.Random(seed)
-    real = base / "real-models"
-    real.mkdir(parents=True)
-    root = real
-    if rng.random() < 0.3:
-        root = base / "models"
-        make_link(root, real, folder=True)
-    staging = base / "imports"
-    staging.mkdir()
-    outside = base / "outside"
-    (outside / "x").mkdir(parents=True)
-    config = replace(
-        template,
-        lmstudio_models_dir=root,
-        import_staging_dir=staging,
-        state_file=base / "state.json",
-    )
+def test_reclaim_keeps_files_another_model_still_uses(make_config, monkeypatch):
+    config = make_config()
+    syncer = Syncer(config, FakeLMStudio(config), StateStore(config.state_file))
     now = datetime.now(tz=timezone.utc)
-    olds: list[Path] = []
 
-    def record(name, repo, filename, *, spelled=None, imported=True, legacy=False):
-        dest = root.joinpath(*repo.split("/"), filename)
-        if imported:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if not dest.exists():
-                dest.write_bytes(filename.encode())
-        alias = staging / filename
-        if not alias.exists():
-            alias.write_bytes(filename.encode())
+    def record(name: str, filename: str) -> SyncRecord:
+        dest = config.lmstudio_models_dir / "ollama" / "shared" / filename
+        alias = config.import_staging_dir / filename
+        for path in (dest, alias):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(filename.encode())
         artifact = SyncedArtifact(
             role=ArtifactRole.MODEL,
-            digest="sha256:" + hashlib.sha256(filename.encode()).hexdigest(),
-            blob_path=outside / "blob",
+            digest=digest(0, 0),
+            blob_path=alias,
             import_alias_path=alias,
-            imported_model_path=(spelled or dest) if imported else None,
-            imported_identity=(
-                None if legacy or not dest.exists() else files_module.identity(dest)
-            ),
+            imported_model_path=dest,
+            imported_identity=files_module.identity(dest),
         )
-        return SyncRecord(name, repo, LinkMode.COPY, now, (artifact,)), dest
+        return SyncRecord(name, "ollama/shared", LinkMode.COPY, now, (artifact,))
 
-    records = {}
-    plan = []
-    for index in range(rng.randint(2, 6)):
-        name = f"m{index}:1b"
-        repo = rng.choice([f"ollama/m{index}", "ollama/shared"])
-        old_name = rng.choice([f"m{index}-old.gguf", "common.gguf"])
-        spelled = None
-        if rng.random() < 0.15:
-            # Case differs from the disk: another path except on Windows.
-            spelled = root.joinpath(*repo.upper().split("/"), old_name)
-        old, dest = record(
-            name, repo, old_name, spelled=spelled, legacy=rng.random() < 0.2
-        )
-        new_name = rng.choice([f"m{index}-new.gguf", f"m{index}-OLD.gguf"])
-        new, _ = record(name, repo, new_name)
-        records[name] = old
-        plan.append((old, new))
-        olds.append(dest)
-    hooks: dict[int, list] = {}
-    for index in range(rng.randint(0, 4)):
-        kind = rng.choice(["shares", "via-alias", "escapes", "outside"] * 3 + ["bad"])
-        name = f"o{index}:1b"
-        target = rng.choice(olds)
-        if kind == "shares":
-            records[name], _ = record(name, "ollama/other", target.name)
-            records[name] = replace(
-                records[name],
-                artifacts=(
-                    replace(records[name].artifacts[0], imported_model_path=target),
-                ),
-            )
-        elif kind == "via-alias":
-            # Resolves to ``target`` once alias/ becomes a link mid-sync.
-            alias = base / f"alias{index}"
-            spelled = alias / target.name
-            records[name], _ = record(name, "ollama/other", target.name)
-            records[name] = replace(
-                records[name],
-                artifacts=(
-                    replace(records[name].artifacts[0], imported_model_path=spelled),
-                ),
-            )
-            hooks.setdefault(rng.randrange(len(plan)), []).append(
-                lambda alias=alias, target=target: make_link(
-                    alias, target.parent, folder=True
-                )
-            )
-        elif kind == "bad":
-            records[name], _ = record(name, "broken", "b.gguf", imported=False)
-        elif kind == "escapes":
-            # Unrelated, but its folder resolves outside the models directory.
-            (root / "evil").mkdir(exist_ok=True)
-            evil = root / "evil" / f"x{index}"
-            records[name], _ = record(name, f"evil/x{index}", "e.gguf", imported=False)
-            if rng.random() < 0.5:
-                make_link(evil, outside / "x", folder=True)
-            else:
-                hooks.setdefault(rng.randrange(len(plan)), []).append(
-                    lambda evil=evil: make_link(evil, outside / "x", folder=True)
-                )
-        else:
-            records[name], _ = record(name, "ollama/far", "f.gguf")
-            records[name] = replace(
-                records[name],
-                artifacts=(
-                    replace(
-                        records[name].artifacts[0],
-                        imported_model_path=outside / "far" / "f.gguf",
-                    ),
-                ),
-            )
-    mine = real / "mine"
-    mine.mkdir()
-    for index in range(rng.randint(0, 3)):
-        kind = rng.choice(["file", "folder", "dangling", "alias", "relative"])
-        link = mine / f"l{index}"
-        target = rng.choice(olds)
-        if kind == "file":
-            make_link(link, target)
-        elif kind == "folder":
-            make_link(link, target.parent, folder=True)
-        elif kind == "dangling":
-            make_link(link, real / "gone.gguf")
-        elif kind == "alias":
-            make_link(link, staging / target.name)
-        else:
-            make_link(link, Path(os.path.relpath(target, mine)))
-    for index in range(rng.randint(0, 2)):
-        # A user links an old file just before its reclaim.
-        target = rng.choice(olds)
-        link = mine / f"later{index}"
-        hooks.setdefault(rng.randrange(len(plan)), []).append(
-            lambda link=link, target=target: make_link(link, target)
-        )
-    denied = set()
-    if rng.random() < 0.2:
-        # Sorted relative names: both copies must pick the same folder.
-        folders = {p.parent for p in olds} | {mine, root / "evil"}
-        names = sorted(str(p.relative_to(base)) for p in folders if p.is_dir())
-        denied.add(base / rng.choice(names))
-    order = list(records.items())
-    rng.shuffle(order)
-    rng.shuffle(plan)
-    return config, dict(order), plan, hooks, denied
+    old, new = record("m:1b", "old.gguf"), record("m:1b", "new.gguf")
+    other = replace(old, canonical_name="o:1b")
+    (artifact,) = old.artifacts
+    used = [artifact.imported_model_path, artifact.import_alias_path]
 
+    # Another record keeps them, a 0.2.0 one without identity too.
+    legacy_other = replace(
+        other, artifacts=(replace(artifact, imported_identity=None),)
+    )
+    for others in ({"o:1b": other}, {"o:1b": legacy_other}):
+        syncer._reclaim(old, new, {"m:1b": old, **others})
+        assert all(path.exists() for path in used)
 
-def play(base, template, seed, reclaim, denied_all):
-    config, records, plan, hooks, denied = scenario(base, template, seed)
-    denied_all.update(os.path.realpath(path) for path in denied)
-    syncer = Syncer(config, FakeLMStudio(), StateStore(config.state_file))
-    before = set(base.rglob("*"))
-    outcomes = []
-    for index, (old, new) in enumerate(plan):
-        try:
-            reclaim(syncer, old, new, records)
-        except (OSError, RuntimeError, ValueError) as exc:
-            outcomes.append(type(exc).__name__)
-        else:
-            outcomes.append("ok")
-            records[new.canonical_name] = new
-        for action in hooks.get(index, ()):
-            action()
-    denied_all.clear()
-    after = set(base.rglob("*"))
-    survivors = {(os.path.relpath(path, base), path.is_symlink()) for path in after}
-    return outcomes, survivors, len(before - after)
+    def unreadable(path="."):
+        raise PermissionError(13, "Permission denied", os.fspath(path))
 
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", unreadable)
+        syncer._reclaim(old, new, {"m:1b": old})  # Links unknown: keeps all.
+    assert all(path.exists() for path in used)
+    syncer._reclaim(old, new, {"m:1b": old})
+    assert not any(path.exists() for path in used)
 
-def test_reclaim_never_deletes_what_main_keeps(make_config, tmp_path, monkeypatch):
-    """Random libraries: the new reclaim deletes a subset of main's, in fact the same.
-
-    STUDIOLINK_RECLAIM_SEEDS and STUDIOLINK_RECLAIM_SEED0 run more seeds.
-    """
-    count = int(os.environ.get("STUDIOLINK_RECLAIM_SEEDS", "100"))
-    first = int(os.environ.get("STUDIOLINK_RECLAIM_SEED0", "0"))
-    template = make_config()
-    denied: set[str] = set()
-    real_scandir = os.scandir
-
-    def scandir(path="."):
-        if not isinstance(path, int) and os.path.realpath(path) in denied:
-            raise PermissionError(13, "Permission denied", os.fspath(path))
-        return real_scandir(path)
-
-    monkeypatch.setattr(os, "scandir", scandir)
-    seen = Counter()
-    for seed in range(first, first + count):
-        base = tmp_path / str(seed)
-        expected, kept, deleted = play(
-            base / "main", template, seed, main_reclaim, denied
-        )
-        actual, left, _ = play(base / "new", template, seed, Syncer._reclaim, denied)
-        assert left >= kept, f"seed {seed} deleted {sorted(kept - left)}"
-        assert (actual, left) == (expected, kept), f"seed {seed}"
-        seen.update(expected)
-        seen["deleted"] += deleted
-        shutil.rmtree(base, ignore_errors=True)
-    print(f"seeds {first}..{first + count - 1}: {dict(seen)}")
-    # The seeds really cover deletions as well as each way main keeps files.
-    assert seen["ok"] and seen["ValueError"] and seen["deleted"], seen
+    # A 0.2.0 record has no identity: an equal copy is still recognised.
+    legacy = record("m:1b", "legacy.gguf")
+    (artifact,) = legacy.artifacts
+    legacy = replace(legacy, artifacts=(replace(artifact, imported_identity=None),))
+    syncer._reclaim(legacy, new, {})
+    assert not artifact.imported_model_path.exists()
+    # An import the user already deleted is nothing to refuse.
+    artifact.import_alias_path.write_bytes(b"alias")
+    syncer._reclaim(legacy, new, {})
+    assert not artifact.import_alias_path.exists()

@@ -15,6 +15,7 @@ from studiolink.models import (
     ImportMode,
     LinkMode,
     PruneReport,
+    PruneResult,
     SyncResult,
 )
 from studiolink.service import StatusEntry
@@ -46,8 +47,6 @@ class FakeService:
         self.calls.append(
             ("sync", model_names, sync_all, link_mode, import_mode, dry_run)
         )
-        if not model_names and not sync_all:
-            raise ValueError("provide at least one model name or use --all")
         return [SyncResult(model=self._model, status="synced", message="ok")]
 
     automatic_mode = (LinkMode.HARD_LINK, "hard links work")
@@ -67,7 +66,7 @@ class FakeService:
 @pytest.fixture
 def fake_service(monkeypatch, make_config):
     service = FakeService(make_config())
-    monkeypatch.setattr(cli, "StudioLinkService", lambda *a, **k: service)
+    monkeypatch.setattr(cli, "StudioLinkService", lambda: service)
     return service
 
 
@@ -84,13 +83,6 @@ class TestParserMatrix:
     def test_no_args_prints_help(self, fake_service, capsys):
         assert cli.main([]) == 0
         assert "usage" in out(capsys)
-
-    def test_help_command(self, fake_service, capsys):
-        # Regression: `sdl help` used to exit 1 with "Invalid command".
-        assert cli.main(["help"]) == 0
-        text = out(capsys)
-        assert "Available Commands" in text
-        assert "prune" in text
 
     def test_version_flag(self, fake_service, capsys):
         with pytest.raises(SystemExit) as exit_info:
@@ -110,54 +102,41 @@ class TestParserMatrix:
         assert exit_info.value.code == 2
         assert "invalid choice" in err(capsys)
 
-    def test_verbose_flag_after_subcommand(self, fake_service, caplog):
-        # Regression: `sdl scan -v` used to fail with "Invalid command".
+    @pytest.mark.parametrize(
+        ("argv", "debug"),
+        [
+            # Regression: `sdl scan -v` used to fail with "Invalid command".
+            (["scan", "-v"], True),
+            (["-v", "scan"], True),
+            (["scan", "--verbose"], True),
+            (["scan"], False),
+        ],
+    )
+    def test_verbose_flag(self, fake_service, caplog, argv, debug):
         caplog.set_level(logging.DEBUG, logger="studiolink")
-        assert cli.main(["scan", "-v"]) == 0
-        debug_records = [
-            r
-            for r in caplog.records
-            if r.name == "studiolink" and r.levelno == logging.DEBUG
-        ]
-        assert debug_records, "expected debug logging to be enabled"
-
-    def test_verbose_flag_before_subcommand(self, fake_service, caplog):
-        caplog.set_level(logging.DEBUG, logger="studiolink")
-        assert cli.main(["-v", "scan"]) == 0
-        debug_records = [
-            r
-            for r in caplog.records
-            if r.name == "studiolink" and r.levelno == logging.DEBUG
-        ]
-        assert debug_records, "expected debug logging to be enabled"
-
-    def test_no_verbose_means_no_debug(self, fake_service, caplog):
-        caplog.set_level(logging.DEBUG, logger="studiolink")
-        assert cli.main(["scan"]) == 0
-        debug_records = [
-            r
-            for r in caplog.records
-            if r.name == "studiolink" and r.levelno == logging.DEBUG
-        ]
-        assert not debug_records
-
-    def test_verbose_long_form(self, fake_service, caplog):
-        caplog.set_level(logging.DEBUG, logger="studiolink")
-        assert cli.main(["scan", "--verbose"]) == 0
-        assert any(
+        assert cli.main(argv) == 0
+        assert debug == any(
             r.name == "studiolink" and r.levelno == logging.DEBUG
             for r in caplog.records
         )
 
 
 class TestSyncCommand:
-    def test_sync_requires_models(self, fake_service, capsys):
+    def test_link_mode_conflict_rejected(self, fake_service, capsys):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["sync", "llama3", "--copy", "--hard-link"])
+        assert exc.value.code == 2
+        assert "not allowed with argument --copy" in err(capsys)
+
+    def test_invalid_request_exits_with_usage_code(
+        self, fake_service, monkeypatch, capsys
+    ):
+        def reject(**kwargs):
+            raise ValueError("provide at least one model name or use --all")
+
+        monkeypatch.setattr(fake_service, "sync", reject)
         assert cli.main(["sync"]) == 2
         assert "provide at least one model name" in err(capsys)
-
-    def test_link_mode_conflict_rejected(self, fake_service, capsys):
-        assert cli.main(["sync", "llama3", "--copy", "--hard-link"]) == 2
-        assert "choose only one" in err(capsys)
 
     def test_sync_passes_arguments_through(self, fake_service):
         assert cli.main(["sync", "llama3:1b", "--dry-run", "--copy"]) == 0
@@ -178,7 +157,7 @@ class TestSyncCommand:
         assert payload[0]["status"] == "synced"
         assert payload[0]["model"] == "llama3:1b"
 
-    def test_sync_error_result_exits_nonzero(self, fake_service, monkeypatch, capsys):
+    def test_sync_error_result_exits_nonzero(self, fake_service, monkeypatch):
         def failing_sync(**kwargs):
             return [
                 SyncResult(model=fake_service._model, status="error", message="bad")
@@ -214,7 +193,7 @@ class TestJsonOutput:
         payload = json.loads(out(capsys))
         assert payload[0]["canonical_name"] == "llama3:1b"
         assert payload[0]["readiness"] == "ready"
-        assert payload[0]["artifacts"] == []
+        assert [a["role"] for a in payload[0]["artifacts"]] == ["model"]
 
     def test_status_json(self, fake_service, capsys):
         assert cli.main(["status", "--json"]) == 0
@@ -258,10 +237,6 @@ class TestPruneCommand:
         }
 
     def test_prune_reports_aliases(self, fake_service, monkeypatch, capsys):
-        from pathlib import Path
-
-        from studiolink.models import PruneResult
-
         report = PruneReport(
             dry_run=False,
             aliases=(PruneResult(Path("old.gguf"), 1024, True, "model gone", True),),
@@ -291,6 +266,22 @@ class TestVersionCompare:
         assert cli._version_tuple("0.1.1") > cli._version_tuple("0.1.0rc1")
 
 
+def fake_pypi(monkeypatch, version):
+    class FakeResponse:
+        def read(self):
+            return json.dumps({"info": {"version": version}}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
+    )
+
+
 class TestUpgradeCommand:
     def test_network_failure_exits_nonzero(self, fake_service, monkeypatch, capsys):
         def broken_urlopen(url, timeout=10):
@@ -300,33 +291,8 @@ class TestUpgradeCommand:
         assert cli.main(["upgrade"]) == 1
         assert "Could not check for updates" in err(capsys)
 
-    def test_already_on_latest(self, fake_service, monkeypatch, capsys):
-        class FakeResponse:
-            def read(self):
-                return json.dumps({"info": {"version": "0.0.1"}}).encode()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-        monkeypatch.setattr(
-            urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
-        )
-        assert cli.main(["upgrade"]) == 0
-        assert "Already on latest" in out(capsys)
-
     def test_upgrade_invokes_module_pip(self, fake_service, monkeypatch, capsys):
-        class FakeResponse:
-            def read(self):
-                return json.dumps({"info": {"version": "99.0.0"}}).encode()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
+        fake_pypi(monkeypatch, "99.0.0")
 
         commands = []
 
@@ -334,9 +300,6 @@ class TestUpgradeCommand:
             commands.append(command)
             return subprocess.CompletedProcess(command, 0, "", "")
 
-        monkeypatch.setattr(
-            urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
-        )
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
 
         assert cli.main(["upgrade"]) == 0
@@ -349,44 +312,19 @@ class TestUpgradeCommand:
         assert "Upgraded" in out(capsys)
 
     def test_upgrade_failure_shows_pip_output(self, fake_service, monkeypatch, capsys):
-        class FakeResponse:
-            def read(self):
-                return json.dumps({"info": {"version": "99.0.0"}}).encode()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
+        fake_pypi(monkeypatch, "99.0.0")
 
         def failing_run(command, **kwargs):
             return subprocess.CompletedProcess(
                 command, 1, "", "externally-managed-environment"
             )
 
-        monkeypatch.setattr(
-            urllib.request, "urlopen", lambda url, timeout=10: FakeResponse()
-        )
         monkeypatch.setattr(cli.subprocess, "run", failing_run)
 
         assert cli.main(["upgrade"]) == 1
         text = err(capsys)
         assert "externally-managed-environment" in text
         assert "virtualenv" in text
-
-
-class _FakePyPI:
-    def __init__(self, version):
-        self.version = version
-
-    def read(self):
-        return json.dumps({"info": {"version": self.version}}).encode()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
 
 
 class TestCommandsWithoutService:
@@ -402,12 +340,11 @@ class TestCommandsWithoutService:
 
     def test_help_does_not_build_service(self, capsys):
         assert cli.main(["help"]) == 0
-        assert "Available Commands" in out(capsys)
+        text = out(capsys)
+        assert "Available Commands" in text and "prune" in text
 
     def test_upgrade_does_not_build_service(self, monkeypatch, capsys):
-        monkeypatch.setattr(
-            urllib.request, "urlopen", lambda url, timeout=10: _FakePyPI("0.0.1")
-        )
+        fake_pypi(monkeypatch, "0.0.1")
         assert cli.main(["upgrade"]) == 0
         assert "Already on latest" in out(capsys)
 
@@ -415,9 +352,7 @@ class TestCommandsWithoutService:
         def missing_pip(command, **kwargs):
             raise OSError("cannot run pip")
 
-        monkeypatch.setattr(
-            urllib.request, "urlopen", lambda url, timeout=10: _FakePyPI("99.0.0")
-        )
+        fake_pypi(monkeypatch, "99.0.0")
         monkeypatch.setattr(cli.subprocess, "run", missing_pip)
         assert cli.main(["upgrade"]) == 1
         assert "Error: cannot run pip" in err(capsys)
@@ -442,8 +377,6 @@ def test_importing_cli_does_not_import_urllib_request():
 def test_prune_failure_does_not_claim_space_was_freed(
     fake_service, monkeypatch, capsys, tmp_path
 ):
-    from studiolink.models import PruneResult
-
     report = PruneReport(
         dry_run=False,
         imports=(
@@ -460,8 +393,6 @@ def test_prune_failure_does_not_claim_space_was_freed(
 def test_prune_displays_destination_cleanup(
     fake_service, monkeypatch, capsys, tmp_path
 ):
-    from studiolink.models import PruneResult
-
     report = PruneReport(
         dry_run=False,
         imports=(PruneResult(tmp_path / "model.gguf", 100, True, "obsolete", True),),

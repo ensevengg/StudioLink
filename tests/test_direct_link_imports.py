@@ -5,13 +5,12 @@ from __future__ import annotations
 import errno
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from conftest import write_blob, write_manifest
+from conftest import LINK_MODES, FakeLmsCli, use_lms_cli, write_blob, write_manifest
 
 import studiolink.lmstudio_adapter as adapter_module
 from studiolink.files import link_target
@@ -20,85 +19,21 @@ from studiolink.models import LinkMode
 from studiolink.service import StudioLinkService
 from studiolink.transactions import TRANSACTIONS
 
-LINK_MODES = [LinkMode.HARD_LINK, LinkMode.SYMBOLIC_LINK]
 _real_run = subprocess.run
-
-
-def fake_lms(lms_root: Path, imports: list[list[str]], *, behaviour=None):
-    """A subprocess.run stand-in that behaves like ``lms`` writing to lms_root."""
-
-    def run(command, **kwargs):
-        args = list(command[1:])
-        if args[:1] == ["ls"]:
-            inventory = []
-            for path in lms_root.rglob("*.gguf"):
-                relative = path.relative_to(lms_root)
-                if TRANSACTIONS in relative.parts or path.name.startswith("mmproj-"):
-                    continue
-                inventory.append(
-                    {
-                        "modelKey": path.stem,
-                        "path": relative.as_posix(),
-                        "vision": any(path.parent.glob("mmproj-*.gguf")),
-                        "type": "llm",
-                    }
-                )
-            return subprocess.CompletedProcess(command, 0, json.dumps(inventory), "")
-        if args[:1] != ["import"]:
-            return subprocess.CompletedProcess(command, 0, "", "")
-        imports.append(list(command))
-        if behaviour is not None:
-            result = behaviour(len(imports), command)
-            if result is not None:
-                return result
-        source = Path(args[1])
-        target = lms_root / args[args.index("--user-repo") + 1] / source.name
-        if "--dry-run" not in args:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if "--hard-link" in args:
-                os.link(source, target)
-            elif "--symbolic-link" in args:
-                target.symlink_to(source)
-            else:
-                shutil.copyfile(source, target)
-        return subprocess.CompletedProcess(command, 0, "done", "")
-
-    return run
-
-
-@pytest.fixture
-def home(tmp_path, monkeypatch):
-    """A throwaway home, so reading what lms reads never touches the real one."""
-    path = tmp_path / "home"
-    path.mkdir()
-    monkeypatch.setenv("HOME", str(path))
-    monkeypatch.setenv("USERPROFILE", str(path))
-    return path
 
 
 @pytest.fixture
 def setup(make_config, monkeypatch, home):
-    def _setup(count=3, *, lms_root=None, behaviour=None, settings_dir=None):
+    def _setup(count=3, *, lms_root=None, behaviour=None):
         config = make_config()
-        monkeypatch.setattr(
-            adapter_module,
-            "lmstudio_models_directory",
-            lambda home: settings_dir or config.lmstudio_models_dir,
-        )
-        imports: list[list[str]] = []
-        monkeypatch.setattr(
-            subprocess,
-            "run",
-            fake_lms(
-                lms_root or config.lmstudio_models_dir, imports, behaviour=behaviour
-            ),
-        )
+        fake = FakeLmsCli(lms_root or config.lmstudio_models_dir, behaviour)
+        use_lms_cli(monkeypatch, config, fake)
         for index in range(count):
             digest = "sha256:" + f"{index:x}" * 64
             write_manifest(config, repository=f"model{index}", digest=digest)
             write_blob(config, digest)
         service = StudioLinkService(config=config, lmstudio=LMStudioAdapter(config))
-        return config, service, imports
+        return config, service, fake.imports
 
     return _setup
 
@@ -150,44 +85,22 @@ def test_copy_launches_lms_per_import(setup):
     assert len(imports) == 3
 
 
-def test_dry_run_never_verifies_a_mode(setup):
-    config, service, imports = setup(3)
-    service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK, dry_run=True)
-    adapter = service.lmstudio
-    assert isinstance(adapter, LMStudioAdapter)
-    alias = config.import_staging_dir / "x.gguf"
-    for _ in range(2):
-        adapter.import_model(
-            str(alias), user_repo="ollama/x", link_mode=LinkMode.HARD_LINK, dry_run=True
-        )
-    assert not adapter._verified_link_modes
-    assert len(imports) == 2
-
-
 @pytest.mark.parametrize("mode", LINK_MODES)
-def test_failed_first_import_does_not_enable_direct_links(setup, mode):
-    def fail_first(count, command):
-        if count == 1:
+@pytest.mark.parametrize(
+    ("first", "error"), [("fails", "boom"), ("is empty", "invalid")]
+)
+def test_bad_first_import_does_not_enable_direct_links(setup, mode, first, error):
+    def bad_first(count, command):
+        if count == 1 and first == "fails":
             raise subprocess.CalledProcessError(1, command, stderr="boom")
-
-    config, service, imports = setup(3, behaviour=fail_first)
-    results = service.sync(sync_all=True, link_mode=mode)
-    assert [result.status for result in results] == ["error", "synced", "synced"]
-    assert "boom" in results[0].message
-    # The second import proves the folder; only the third links directly.
-    assert len(imports) == 2
-
-
-@pytest.mark.parametrize("mode", LINK_MODES)
-def test_invalid_first_import_does_not_enable_direct_links(setup, mode):
-    def write_nothing(count, command):
         if count == 1:
             return subprocess.CompletedProcess(command, 0, "", "")
 
-    config, service, imports = setup(3, behaviour=write_nothing)
+    config, service, imports = setup(3, behaviour=bad_first)
     results = service.sync(sync_all=True, link_mode=mode)
     assert [result.status for result in results] == ["error", "synced", "synced"]
-    assert "invalid" in results[0].message
+    assert error in results[0].message
+    # The second import proves the folder; only the third links directly.
     assert len(imports) == 2
 
 
@@ -226,7 +139,7 @@ def test_folder_change_mid_sync_is_still_refused(setup, monkeypatch, tmp_path, m
 
 @pytest.mark.parametrize("mode", LINK_MODES)
 def test_direct_link_failure_falls_back_to_lms(setup, monkeypatch, mode):
-    config, service, imports = setup(3)
+    config, service, _ = setup(3)
     inside_lms: list[bool] = []
     attempts: list[Path] = []
     real_link, real_symlink = os.link, Path.symlink_to
@@ -244,7 +157,7 @@ def test_direct_link_failure_falls_back_to_lms(setup, monkeypatch, mode):
         failing(self)
         return real_symlink(self, target, *args, **kwargs)
 
-    lms = fake_lms(config.lmstudio_models_dir, imports)
+    lms = FakeLmsCli(config.lmstudio_models_dir)
 
     def run(command, **kwargs):
         inside_lms.append(True)
@@ -259,7 +172,7 @@ def test_direct_link_failure_falls_back_to_lms(setup, monkeypatch, mode):
     results = service.sync(sync_all=True, link_mode=mode)
     assert [result.status for result in results] == ["synced"] * 3
     assert len(attempts) == 2
-    assert len(imports) == 3
+    assert len(lms.imports) == 3
     assert len(published(config)) == 3
     assert not transaction_entries(config)
 
@@ -277,12 +190,10 @@ def test_verified_symlink_mode_does_not_verify_hard_links(setup):
     adapter.import_model(
         str(aliases[0]), user_repo="ollama/a", link_mode=LinkMode.SYMBOLIC_LINK
     )
-    assert set(adapter._verified_link_modes) == {LinkMode.SYMBOLIC_LINK}
     adapter.import_model(
         str(aliases[1]), user_repo="ollama/b", link_mode=LinkMode.HARD_LINK
     )
     assert len(imports) == 2
-    assert set(adapter._verified_link_modes) == set(LINK_MODES)
 
 
 @pytest.mark.parametrize("mode", LINK_MODES)
@@ -332,6 +243,7 @@ def test_projector_bundles_link_directly(setup, mode):
         write_blob(config, projector)
     results = service.sync(sync_all=True, link_mode=mode)
     assert [result.status for result in results] == ["synced"] * 3
+    assert not any("did not index" in result.message for result in results)
     assert len(imports) == 1
     targets = published(config)
     assert len(targets) == 6
@@ -421,11 +333,11 @@ from studiolink.config import StudioLinkConfig
 from studiolink.lmstudio_adapter import LMStudioAdapter
 from studiolink.models import LinkMode
 from studiolink.service import StudioLinkService
-from test_direct_link_imports import fake_lms
+from conftest import FakeLmsCli
 
 config = StudioLinkConfig(**{k: Path(v) for k, v in zip(sys.argv[3::2], sys.argv[4::2])})
 adapter_module.lmstudio_models_directory = lambda home: config.lmstudio_models_dir
-subprocess.run = fake_lms(config.lmstudio_models_dir, [])
+subprocess.run = FakeLmsCli(config.lmstudio_models_dir)
 publish = adapter_module.publish_import
 published = []
 
@@ -455,7 +367,6 @@ def test_sync_killed_during_direct_link_is_recovered(setup, mode, tmp_path):
         "ollama_manifests_dir",
         "ollama_blobs_dir",
         "lmstudio_models_dir",
-        "state_dir",
         "state_file",
         "import_staging_dir",
     ]

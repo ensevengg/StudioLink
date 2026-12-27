@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from conftest import write_blob, write_manifest
+from conftest import (
+    LINK_MODES,
+    FakeLmsCli,
+    use_lms_cli,
+    write_blob,
+    write_manifest,
+)
 
 import studiolink.lmstudio_adapter as adapter_module
 from studiolink.lmstudio_adapter import (
@@ -22,56 +27,12 @@ from studiolink.service import StudioLinkService
 from studiolink.state import StateStore
 from studiolink.transactions import TRANSACTIONS
 
-LINK_MODES = [LinkMode.HARD_LINK, LinkMode.SYMBOLIC_LINK]
-
-
-class FakeLms:
-    """Stands in for subprocess.run; ``hang`` and ``fail`` name lms commands."""
-
-    def __init__(self, models: Path) -> None:
-        self.models = models
-        self.launches: list[tuple[str, float]] = []
-        self.hang: set[str] = set()
-        self.fail: set[str] = set()
-        self.missing = False
-
-    def count(self, name: str) -> int:
-        return sum(1 for launched, _ in self.launches if launched == name)
-
-    def __call__(self, command, **kwargs):
-        name = command[1]
-        self.launches.append((name, kwargs["timeout"]))
-        if self.missing:
-            raise FileNotFoundError("lms is missing")
-        if name in self.hang:
-            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-        if name in self.fail:
-            raise subprocess.CalledProcessError(1, command, "", "lms broke")
-        if name == "ls":
-            return subprocess.CompletedProcess(command, 0, "[]", "")
-        source = Path(command[2])
-        target = self.models / command[command.index("--user-repo") + 1] / source.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if "--hard-link" in command:
-            os.link(os.path.realpath(source), target)
-        elif "--symbolic-link" in command:
-            target.symlink_to(source)
-        else:
-            target.write_bytes(Path(source).read_bytes())
-        return subprocess.CompletedProcess(command, 0, "ok", "")
-
 
 @pytest.fixture
 def lms(make_config, monkeypatch, tmp_path):
     config = make_config()
     config.lmstudio_models_dir.mkdir(parents=True)
-    monkeypatch.setattr(
-        adapter_module,
-        "lmstudio_models_directory",
-        lambda home: config.lmstudio_models_dir,
-    )
-    fake = FakeLms(config.lmstudio_models_dir)
-    monkeypatch.setattr(adapter_module.subprocess, "run", fake)
+    fake = use_lms_cli(monkeypatch, config, FakeLmsCli(config.lmstudio_models_dir))
     sources = tmp_path / "sources"
     sources.mkdir()
     return config, fake, sources
@@ -96,9 +57,9 @@ def leftovers(config) -> list[Path]:
 @pytest.mark.parametrize(
     ("mode", "timeout"),
     [
-        (LinkMode.HARD_LINK, adapter_module.DEFAULT_TIMEOUT),
-        (LinkMode.SYMBOLIC_LINK, adapter_module.DEFAULT_TIMEOUT),
-        (LinkMode.COPY, adapter_module.IMPORT_TIMEOUT),
+        (LinkMode.HARD_LINK, 60),
+        (LinkMode.SYMBOLIC_LINK, 60),
+        (LinkMode.COPY, 3600),
     ],
 )
 def test_timeout_used_per_mode(lms, mode, timeout):
@@ -107,8 +68,6 @@ def test_timeout_used_per_mode(lms, mode, timeout):
     import_one(adapter, sources, 0, mode)
     adapter.list_models()
     assert fake.launches == [("import", timeout), ("ls", 60)]
-    assert adapter_module.DEFAULT_TIMEOUT == 60
-    assert adapter_module.IMPORT_TIMEOUT == 3600
 
 
 @pytest.mark.parametrize("mode", LINK_MODES)
@@ -292,7 +251,7 @@ def test_sync_with_hung_import_fails_each_model_after_one_launch(lms, mode):
         assert "not tried again" in result.message
         assert "timed out after 60s" in result.message
     assert fake.count("import") == 1
-    # As before: no records, no imports, aliases and transactions cleaned up.
+    # No records, no imports, aliases and transactions cleaned up.
     assert StateStore(config.state_file).get_all_records() == {}
     assert library_files(config) == [TRANSACTIONS]
     staging = config.import_staging_dir
@@ -305,5 +264,5 @@ def test_sync_with_hung_import_fails_each_model_after_one_launch(lms, mode):
     )
     results = service.sync(sync_all=True, link_mode=mode)
     assert [r.status for r in results] == ["synced"] * len(DIGESTS)
-    assert fake.count("import") > 1  # lms was asked again
+    assert fake.count("import") == 2  # lms was asked again, then linked directly
     assert len(StateStore(config.state_file).get_all_records()) == len(DIGESTS)

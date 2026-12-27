@@ -1,7 +1,7 @@
 # Multi-artifact Ollama model validation
 
 **Date:** 2026-08-31  
-**Status:** Phase 0 complete; proceed with a constrained model + projector implementation
+**Status:** implemented in 0.3.0
 
 ## Decision
 
@@ -10,17 +10,7 @@ StudioLink can safely support an Ollama manifest containing exactly:
 - one `application/vnd.ollama.image.model` GGUF; and
 - zero or one `application/vnd.ollama.image.projector` GGUF.
 
-Both files must be imported into the same LM Studio `user/repo` directory. The projector alias must start with `mmproj-` and end in `.gguf`. A digest-keyed suffix is accepted by LM Studio, so aliases do not need to retain the original upstream filename.
-
-The first implementation must reject, rather than partially sync:
-
-- manifests with more than one model layer;
-- manifests with more than one projector layer;
-- manifests containing an Ollama adapter layer;
-- manifests containing an Ollama draft layer; and
-- manifests whose only model representation is an Ollama tensor layer.
-
-An Ollama draft layer is not part of the importable model bundle. LM Studio treats speculative draft models as separately selected model resources, not as files automatically associated by `lms import`. Phase 1 should report a draft layer as an unsupported semantic extension and block sync instead of claiming exact Ollama-to-LM-Studio parity.
+Both files must be imported into the same LM Studio `user/repo` directory. The projector alias must start with `mmproj-` and end in `.gguf`. A digest-keyed suffix is accepted by LM Studio, so aliases do not need to retain the original upstream filename. `--direct` cannot import a bundle, because the blob's own basename loses the `mmproj-` prefix.
 
 ## Primary-source findings
 
@@ -120,16 +110,6 @@ All temporary aliases, imported targets, and resulting inventory entries were re
 | `image.draft` | Reject model | LM Studio selects draft models separately; `lms import` cannot preserve the bundle relationship |
 | `image.tensor` | Reject model | Not a standalone GGUF import supported by `lms import` |
 | template/system/params/license/config | Do not import as artifacts | Manifest metadata, not LM Studio model files |
-
-## Consequences for Phase 1
-
-1. Add artifacts without changing the user-facing model selection seam.
-2. Treat model and projector as required artifacts for readiness and sync.
-3. Preserve the existing primary model alias naming; prefix projector aliases with `mmproj-`.
-4. Import both into the same `user_repo` using separate CLI calls.
-5. Do not allow `--direct` for projector bundles because the opaque blob basename loses the required `mmproj-` role marker.
-6. Do not claim support for adapters, drafts, tensor-only manifests, or multiple projectors.
-7. Add `lms ls --json` inventory parsing before relying on inferred destination paths for multi-artifact reconciliation.
 
 ## Remaining uncertainty
 

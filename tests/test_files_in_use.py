@@ -6,12 +6,10 @@ import os
 from contextlib import contextmanager
 
 import pytest
-from conftest import DIGEST_A, DIGEST_B, write_blob, write_manifest
+from conftest import DIGEST_B, write_blob, write_bundle, write_manifest
 
 from studiolink.files import explain, open_elsewhere
 from studiolink.models import ImportMode
-
-PROJECTOR = "sha256:" + "c" * 64
 
 
 @pytest.fixture
@@ -37,15 +35,6 @@ def held_open(monkeypatch):
 
 def files(root):
     return {path for path in root.rglob("*") if path.is_file()}
-
-
-def write_bundle(config):
-    layers = [
-        {"mediaType": f"application/vnd.ollama.image.{role}", "digest": digest}
-        for role, digest in (("model", DIGEST_A), ("projector", PROJECTOR))
-    ]
-    write_blob(config, PROJECTOR)
-    return write_manifest(config, content={"layers": layers})
 
 
 def test_sync_changes_nothing_while_the_old_import_is_in_use(library, held_open):
@@ -104,7 +93,8 @@ def test_an_open_file_kept_for_a_users_link_does_not_block(library, held_open):
 
 
 def test_prune_keeps_a_whole_bundle_while_one_file_is_in_use(library, held_open):
-    config, service, _, _, _ = library
+    config, service, _, llama, _ = library
+    llama.unlink()
     manifest = write_bundle(config)
     assert service.sync(sync_all=True)[0].status == "synced"
     root = config.lmstudio_models_dir
@@ -121,7 +111,7 @@ def test_prune_keeps_a_whole_bundle_while_one_file_is_in_use(library, held_open)
     assert "open in another program" in failed[model]
     assert not any(item.removed for item in (*report.imports, *report.aliases))
 
-    assert service.prune().records_removed == ("llama3:1b",)
+    assert service.prune().records_removed == ("llava:1b",)
     assert not files(root) and not files(config.import_staging_dir)
 
 

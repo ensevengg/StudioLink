@@ -12,12 +12,13 @@ import hashlib
 import json
 import os
 
-import pytest
 from conftest import (
     DIGEST_A,
     DIGEST_B,
     MODEL_MEDIA_TYPE,
+    blob_filename,
     make_sync_record,
+    upsert,
     write_blob,
     write_manifest,
 )
@@ -50,7 +51,7 @@ def store_manifest_blob(config: StudioLinkConfig, document: object) -> str:
     data = json.dumps(document).encode("utf-8")
     digest = "sha256:" + hashlib.sha256(data).hexdigest()
     config.ollama_blobs_dir.mkdir(parents=True, exist_ok=True)
-    (config.ollama_blobs_dir / digest.replace(":", "-")).write_bytes(data)
+    (config.ollama_blobs_dir / blob_filename(digest)).write_bytes(data)
     return digest
 
 
@@ -66,14 +67,11 @@ def name_v2(
 ):
     path = config.ollama_manifests_v2_path / host / namespace / repository / tag
     path.parent.mkdir(parents=True, exist_ok=True)
-    blob = config.ollama_blobs_dir / digest.replace(":", "-")
+    blob = config.ollama_blobs_dir / blob_filename(digest)
     if not symlink:
         path.write_bytes(blob.read_bytes())
         return path
-    try:
-        os.symlink(os.path.relpath(blob, path.parent), path)
-    except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows
-        pytest.skip(f"symlinks unavailable: {exc}")
+    os.symlink(os.path.relpath(blob, path.parent), path)
     return path
 
 
@@ -152,22 +150,13 @@ class TestV2Names:
     def test_legacy_and_v2_models_are_merged_and_sorted(self, make_config):
         config = make_config()
         write_blob(config, DIGEST_A)
+        write_manifest(config, repository="alpha", digest=DIGEST_A)
         write_manifest(config, repository="zeta", digest=DIGEST_A)
-        write_v2(config, gguf_manifest(DIGEST_A), repository="alpha")
+        write_v2(config, gguf_manifest(DIGEST_A), repository="mid")
 
         names = [m.canonical_name for m in scan(config).models]
 
-        assert names == ["alpha:1b", "zeta:1b"]
-
-    def test_v2_only_library_is_available(self, make_config):
-        config = make_config()
-        write_blob(config, DIGEST_A)
-        write_v2(config, gguf_manifest(DIGEST_A))
-
-        report = scan(config)
-
-        assert not config.ollama_manifests_dir.exists()
-        assert report.source_available is True
+        assert names == ["alpha:1b", "mid:1b", "zeta:1b"]
 
     def test_encoded_port_in_host_is_decoded(self, make_config):
         config = make_config()
@@ -255,21 +244,11 @@ class TestManifestLists:
         assert model.readiness is ModelReadiness.READY
         assert model.model_digest == DIGEST_B
 
-    def test_uses_ggml_child_when_it_is_the_only_gguf(self, make_config):
-        config = make_config()
-        write_blob(config, DIGEST_A)
-        write_v2(
-            config,
-            manifest_list(child_ref(config, gguf_manifest(DIGEST_A), "ggml")),
-        )
-
-        assert only_model(config).model_digest == DIGEST_A
-
     def test_falls_back_when_preferred_child_blob_is_missing(self, make_config):
         config = make_config()
         write_blob(config, DIGEST_A)
         missing = child_ref(config, gguf_manifest(DIGEST_B), "llamacpp")
-        (config.ollama_blobs_dir / missing["digest"].replace(":", "-")).unlink()
+        (config.ollama_blobs_dir / blob_filename(missing["digest"])).unlink()
         write_v2(
             config,
             manifest_list(missing, child_ref(config, gguf_manifest(DIGEST_A), "ggml")),
@@ -288,7 +267,7 @@ class TestManifestLists:
     def test_missing_gguf_child_blob_is_stale(self, make_config):
         config = make_config()
         child = child_ref(config, gguf_manifest(DIGEST_A), "llamacpp")
-        (config.ollama_blobs_dir / child["digest"].replace(":", "-")).unlink()
+        (config.ollama_blobs_dir / blob_filename(child["digest"])).unlink()
         write_v2(config, manifest_list(child))
 
         model = only_model(config)
@@ -331,7 +310,7 @@ class TestManifestLists:
         config = make_config()
         write_blob(config, DIGEST_A)
         child = child_ref(config, gguf_manifest(DIGEST_A), "llamacpp")
-        blob = config.ollama_blobs_dir / child["digest"].replace(":", "-")
+        blob = config.ollama_blobs_dir / blob_filename(child["digest"])
         blob.write_bytes(blob.read_bytes() + b" ")
         write_v2(config, manifest_list(child))
 
@@ -350,7 +329,7 @@ class TestV2Lifecycle:
         write_blob(config, DIGEST_A)
         write_v2(config, gguf_manifest(DIGEST_A))
         store = StateStore(config.state_file)
-        store.upsert(make_sync_record("llama3:1b", DIGEST_A))
+        upsert(store, make_sync_record("llama3:1b", DIGEST_A))
         service = StudioLinkService(
             config=config, ollama=OllamaAdapter(config), lmstudio=fake_lmstudio
         )

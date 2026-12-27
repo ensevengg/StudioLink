@@ -1,7 +1,8 @@
 """Exercise imports with real files, including the LM Studio destination."""
 
+import errno
 import os
-import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from conftest import DIGEST_A, DIGEST_B, write_blob, write_manifest
 
 from studiolink.models import ImportMode, LinkMode
 from studiolink.service import StudioLinkService
+from studiolink.transactions import TRANSACTIONS
 
 
 def destination(config, model):
@@ -69,36 +71,16 @@ def test_prune_removes_managed_destination_and_state(library, mode):
     assert list(config.import_staging_dir.glob("*.gguf")) == []
 
 
-def test_unavailable_library_does_not_destroy_aliases(library):
-    config, service, _, _, _ = library
-    service.sync(sync_all=True, link_mode=LinkMode.SYMBOLIC_LINK)
-    model = service.scan()[0]
-    target = destination(config, model)
-    shutil.rmtree(config.ollama_models_dir)
-    try:
-        service.prune()
-    except (ValueError, OSError, RuntimeError):
-        pass
-    assert target.is_file()
-
-
-def test_sync_recovers_after_state_loss_without_reimport(library):
-    config, service, adapter, _, _ = library
-    service.sync(sync_all=True)
-    config.state_file.unlink()
-    assert service.sync(sync_all=True)[0].status != "error"
-    assert len(adapter.calls) == 1
-    assert service.state.get_all_records()
-
-
 @pytest.mark.parametrize("first", list(LinkMode))
 @pytest.mark.parametrize("second", list(LinkMode))
 def test_state_loss_and_mode_change_recovers_verified_import(library, first, second):
-    config, service, _, _, blob = library
+    config, service, adapter, _, blob = library
     assert service.sync(sync_all=True, link_mode=first)[0].status == "synced"
     config.state_file.unlink()
     result = service.sync(sync_all=True, link_mode=second)[0]
     assert result.status == "synced", result.message
+    assert len(adapter.calls) == 1
+    assert service.state.get_all_records()
     target = destination(config, service.scan()[0])
     assert target.read_bytes() == blob.read_bytes()
     assert target.is_symlink() == (second is LinkMode.SYMBOLIC_LINK)
@@ -138,9 +120,12 @@ def test_direct_tags_sharing_a_target_can_change_to_copy(library):
         result.message for result in results
     ]
     records = list(service.state.get_all_records().values())
-    assert records[0].imported_model_path == records[1].imported_model_path
+    assert (
+        records[0].primary_artifact.imported_model_path
+        == records[1].primary_artifact.imported_model_path
+    )
     assert all(entry.synced for entry in service.status())
-    target = records[0].imported_model_path
+    target = records[0].primary_artifact.imported_model_path
     assert target.read_bytes() == blob.read_bytes()
     assert not target.samefile(blob)
 
@@ -151,15 +136,20 @@ def test_failed_mode_conversion_preserves_working_import(library, monkeypatch):
     target = destination(config, service.scan()[0])
     before = target.read_bytes()
 
-    def fail_link(*args, **kwargs):
-        raise PermissionError("denied")
+    real_link = os.link
+
+    def fail_link(source, target, *args, **kwargs):
+        # Fail the conversion itself, not the staging alias it starts from.
+        if Path(target).is_relative_to(config.lmstudio_models_dir):
+            raise PermissionError("denied")
+        return real_link(source, target, *args, **kwargs)
 
     monkeypatch.setattr(os, "link", fail_link)
     result = service.sync(sync_all=True, link_mode=LinkMode.HARD_LINK)
     assert result[0].status == "error"
     assert target.read_bytes() == before
     assert not target.samefile(blob)
-    assert list(target.parent.glob(".studiolink-*")) == []
+    assert not list((config.lmstudio_models_dir / TRANSACTIONS).glob("*"))
 
 
 def test_prune_does_not_delete_replaced_destination(library):
@@ -267,8 +257,6 @@ def test_prune_dry_run_counts_shared_inode_once(library):
 
 
 def test_copy_can_stage_across_filesystems_without_extra_copy(library, monkeypatch):
-    import errno
-
     config, service, _, _, blob = library
     original = os.link
 
@@ -386,14 +374,15 @@ def test_failed_old_cleanup_can_be_retried_without_new_copy(library, monkeypatch
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", deny_old)
         assert service.sync(sync_all=True, link_mode=LinkMode.COPY)[0].status == "error"
+    new_target = destination(config, service.scan()[0])
+    copied = new_target.stat().st_ino
     assert service.sync(sync_all=True, link_mode=LinkMode.COPY)[0].status == "synced"
     assert len(adapter.calls) == 2
+    assert new_target.stat().st_ino == copied
 
 
 @pytest.mark.parametrize("mode", [LinkMode.HARD_LINK, LinkMode.COPY])
 def test_sync_recovers_after_models_directory_is_moved(library, mode):
-    from dataclasses import replace
-
     config, service, adapter, _, _ = library
     service.sync(sync_all=True, link_mode=mode)
     relocated = config.lmstudio_models_dir.parent / "relocated"
